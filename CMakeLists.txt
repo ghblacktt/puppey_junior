@@ -99,6 +99,8 @@ add_executable(bybit_client
         src/bingx/bingx_private_ws.cpp
         src/htx/htx_api_client.cpp
         src/htx/htx_public_ws.cpp
+        src/TimeDecayStats.cpp
+        src/time_decay_stats.h
 )
 
 target_include_directories(bybit_client PRIVATE
