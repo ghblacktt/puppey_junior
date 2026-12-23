@@ -45,6 +45,13 @@ public:
         double ll_okx_cusum_h_bps         = 3.0;
         double ll_okx_min_final_move_bps  = 8.0;
         double arb_min_net_edge_bps   = 5.0;
+
+        // ── Leader detection ──
+        double   leader_min_move_bps    = 10.0;   // порог значимости move
+        uint64_t leader_event_window_ms = 500;    // окно кластеризации событий
+        size_t   leader_event_history   = 200;    // rolling history
+        size_t   leader_min_events      = 30;     // минимум событий для уверенности
+        double   leader_min_confidence  = 0.40;   // min wins/total для "confident leader"
     };
     struct TradeFlow {
         std::deque<std::pair<uint64_t, double>> trades;
@@ -384,6 +391,29 @@ public:
                       bool is_buyer_maker);
     mutable std::atomic<uint64_t> total_drops_{0};
     uint64_t total_drops() const { return total_drops_.load(std::memory_order_relaxed); }
+
+    struct LeaderStats {
+        struct EventRecord {
+            uint64_t ts_ms = 0;
+            int      first_venue = -1;
+            double   move_bps = 0.0;
+            uint8_t  active_mask = 0;   // bitmask of venues in this event
+        };
+        std::deque<EventRecord> recent_events;
+        std::array<uint64_t, 6> wins = {};
+        std::array<uint64_t, 6> participations = {};
+        int    leader_venue = -1;          // -1 = unknown / not enough data
+        double leader_confidence = 0.0;
+        uint64_t last_compute_ms = 0;
+        mutable std::mutex mtx;
+    };
+
+// Public API
+    void record_move(uint32_t symbol_idx, int venue_id, double move_bps, uint64_t ts_ms);
+    std::pair<int, double> get_leader(uint32_t symbol_idx) const;
+    std::pair<int, double> get_leader_by_symbol(const std::string& symbol) const;
+    std::string dump_leader_stats(uint32_t symbol_idx) const;
+
 private:
     struct CvEvent {
         uint64_t ts_ms;
@@ -477,6 +507,8 @@ private:
                  uint64_t follower_ts_local_ms,
                  double spread_bps, uint64_t now,
                  uint32_t pair_key, bool suspicious);
+
+    std::vector<LeaderStats> leader_stats_;
 
 
 };

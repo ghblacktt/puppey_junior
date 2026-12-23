@@ -49,6 +49,7 @@ void CrossVenueSignalEngine::set_symbols(const std::vector<std::string>& syms) {
     sym_to_idx_.reserve(syms.size());
     idx_to_sym_.reserve(syms.size());
     states_.resize(syms.size());
+    leader_stats_.resize(syms.size());
     for (size_t i = 0; i < syms.size(); ++i) {
         sym_to_idx_[syms[i]] = static_cast<uint32_t>(i);
         idx_to_sym_.push_back(syms[i]);
@@ -1225,10 +1226,14 @@ void CrossVenueSignalEngine::process_lead_lag_bucket_for_venue(
     if (leader_move_cb_) {
         leader_move_cb_(symbol, venue_id, cum_move_bps, v.bid, v.ask, now_ms);
     }
+// NEW: record move AFTER callback — чтобы callback видел состояние
+// ДО текущего события. record_move добавит текущее событие в историю
+// для будущих сигналов.
+    this->record_move(sym_idx, venue_id, cum_move_bps, now_ms);
 }
 
-double CrossVenueSignalEngine::get_follower_toxicity(
-        const std::string& symbol, const char* follower_venue) const {
+auto CrossVenueSignalEngine::get_follower_toxicity(
+        const std::string& symbol, const char* follower_venue) const -> double {
     auto it = sym_to_idx_.find(symbol);
     if (it == sym_to_idx_.end()) return 0.0;
     const auto& s = states_[it->second];
@@ -1246,8 +1251,8 @@ double CrossVenueSignalEngine::get_follower_toxicity(
     return std::abs(flow->buy_vol - flow->sell_vol) / total;
 }
 
-double CrossVenueSignalEngine::get_follower_ofi(
-        const std::string& symbol, const char* follower_venue) const {
+auto CrossVenueSignalEngine::get_follower_ofi(
+        const std::string& symbol, const char* follower_venue) const -> double {
     auto it = sym_to_idx_.find(symbol);
     if (it == sym_to_idx_.end()) return 0.0;
     const auto& s = states_[it->second];
@@ -1260,7 +1265,7 @@ double CrossVenueSignalEngine::get_follower_ofi(
     return 0.0;
 }
 
-double CrossVenueSignalEngine::get_current_sigma_bps(const std::string& symbol) const {
+auto CrossVenueSignalEngine::get_current_sigma_bps(const std::string& symbol) const -> double {
     auto it = sym_to_idx_.find(symbol);
     if (it == sym_to_idx_.end()) return 5.0; // fallback
 
@@ -1279,12 +1284,12 @@ double CrossVenueSignalEngine::get_current_sigma_bps(const std::string& symbol) 
     return 5.0; // дефолтное значение, если данных нет
 }
 
-double CrossVenueSignalEngine::get_avg_sigma_1m_bps(const std::string& symbol) const {
+auto CrossVenueSignalEngine::get_avg_sigma_1m_bps(const std::string& symbol) const -> double {
     // Для простоты пока вернем текущую, в идеале здесь должно быть EMA от sigma
     return get_current_sigma_bps(symbol);
 }
 
-size_t CrossVenueSignalEngine::queue_depth() const {
+auto CrossVenueSignalEngine::queue_depth() const -> size_t {
     return bybit_q_.size_approx()
            + bitunix_q_.size_approx()
            + okx_q_.size_approx()
@@ -1385,4 +1390,120 @@ void CrossVenueSignalEngine::on_htx_trade(
         if ((n & 0xFF) == 0)
             std::cerr << "[CROSS] htx trade queue full (drops=" << n << ")\n";
     }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// Event-based leader detection
+// ═══════════════════════════════════════════════════════════════
+
+void CrossVenueSignalEngine::record_move(
+        uint32_t symbol_idx, int venue_id, double move_bps, uint64_t ts_ms) {
+    if (symbol_idx >= leader_stats_.size()) return;
+    if (venue_id < 0 || venue_id >= 6) return;
+    if (std::abs(move_bps) < cfg_.leader_min_move_bps) return;
+
+    auto& ls = leader_stats_[symbol_idx];
+    std::lock_guard lk(ls.mtx);
+
+    const uint64_t kWindow = cfg_.leader_event_window_ms;
+
+    // Drop events older than 4× window — сохраняем контекст, но не копим бесконечно
+    while (!ls.recent_events.empty() &&
+           (ts_ms - ls.recent_events.front().ts_ms) > kWindow * 4) {
+        ls.recent_events.pop_front();
+    }
+
+    // Try to join existing event within window
+    bool joined = false;
+    if (!ls.recent_events.empty()) {
+        auto& last = ls.recent_events.back();
+        if ((ts_ms - last.ts_ms) < kWindow) {
+            last.active_mask |= static_cast<uint8_t>(1u << venue_id);
+            if (std::abs(move_bps) > std::abs(last.move_bps)) {
+                last.move_bps = move_bps;
+            }
+            joined = true;
+        }
+    }
+
+    if (!joined) {
+        LeaderStats::EventRecord ev{};
+        ev.ts_ms = ts_ms;
+        ev.first_venue = venue_id;
+        ev.move_bps = move_bps;
+        ev.active_mask = static_cast<uint8_t>(1u << venue_id);
+        ls.recent_events.push_back(ev);
+        while (ls.recent_events.size() > cfg_.leader_event_history) {
+            ls.recent_events.pop_front();
+        }
+    }
+
+    // Recompute wins from rolling history
+    ls.wins.fill(0);
+    ls.participations.fill(0);
+    for (const auto& ev : ls.recent_events) {
+        if (ev.first_venue >= 0 && ev.first_venue < 6) {
+            ls.wins[ev.first_venue]++;
+        }
+        for (int v = 0; v < 6; ++v) {
+            if (ev.active_mask & (1u << v)) ls.participations[v]++;
+        }
+    }
+
+    // Leader selection
+    int best = -1;
+    uint64_t best_wins = 0;
+    for (int v = 0; v < 6; ++v) {
+        if (ls.wins[v] > best_wins) {
+            best_wins = ls.wins[v];
+            best = v;
+        }
+    }
+
+    const uint64_t total = ls.recent_events.size();
+    if (best >= 0 && total >= cfg_.leader_min_events) {
+        const double conf = static_cast<double>(best_wins) / total;
+        if (conf >= cfg_.leader_min_confidence) {
+            ls.leader_venue = best;
+            ls.leader_confidence = conf;
+        } else {
+            ls.leader_venue = -1;
+            ls.leader_confidence = conf;
+        }
+    } else {
+        ls.leader_venue = -1;
+        ls.leader_confidence = 0.0;
+    }
+    ls.last_compute_ms = ts_ms;
+}
+
+std::pair<int, double> CrossVenueSignalEngine::get_leader(uint32_t symbol_idx) const {
+    if (symbol_idx >= leader_stats_.size()) return {-1, 0.0};
+    const auto& ls = leader_stats_[symbol_idx];
+    std::lock_guard lk(ls.mtx);
+    return {ls.leader_venue, ls.leader_confidence};
+}
+
+std::pair<int, double> CrossVenueSignalEngine::get_leader_by_symbol(
+        const std::string& symbol) const {
+    auto it = sym_to_idx_.find(symbol);
+    if (it == sym_to_idx_.end()) return {-1, 0.0};
+    return get_leader(it->second);
+}
+
+std::string CrossVenueSignalEngine::dump_leader_stats(uint32_t symbol_idx) const {
+    if (symbol_idx >= leader_stats_.size()) return "OOB";
+    const auto& ls = leader_stats_[symbol_idx];
+    std::lock_guard lk(ls.mtx);
+    std::ostringstream oss;
+    oss << "n=" << ls.recent_events.size()
+        << " leader=" << ls.leader_venue
+        << " conf=" << std::fixed << std::setprecision(2) << ls.leader_confidence
+        << " wins=[";
+    for (int v = 0; v < 6; ++v) {
+        if (v > 0) oss << ",";
+        oss << ls.wins[v];
+    }
+    oss << "]";
+    return oss.str();
 }
