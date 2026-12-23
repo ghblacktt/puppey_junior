@@ -19,7 +19,8 @@ Screener::Screener(boost::asio::io_context& ioc, const std::string& conn_str)
           conn_str_(conn_str),
           snapshot_timer_(ioc),
           promote_timer_(ioc),
-          pg_reval_timer_(ioc) {}
+          pg_reval_timer_(ioc),
+          pilot_timer_(ioc) {}
 
 ScreenerGlobalConfig Screener::config() const {
     std::lock_guard lk(mtx_);
@@ -340,11 +341,20 @@ void Screener::do_promote() {
         std::lock_guard lk(mtx_);
         for (auto& [sym, s] : stats_) {
             const bool is_active = registry_ && registry_->is_whitelisted(sym);
+            if (registry_) {
+                auto cfg = registry_->get(sym);
+                if (cfg.is_pilot) {
+                    // Пока pilot активен — не трогаем
+                    continue;
+                }
+            }
             if (is_active) ++n_active;
 
-            const bool liquid_ok = s.last_update_rate >= cfg_.min_update_rate_hz && s.last_bbo_notional >= cfg_.min_bbo_notional_usd;
-            const bool spread_is_viable = s.last_spread_median >= 2.0;
-            const bool spread_ok = spread_is_viable && s.last_spread_p75 <= cfg_.max_spread_p75_bps;
+            const bool liquid_ok = s.last_update_rate >= cfg_.min_update_rate_hz &&
+                                   s.last_bbo_notional >= cfg_.min_bbo_notional_usd;
+            const bool spread_is_viable = s.last_spread_median >= 0.5;
+            const bool spread_ok = spread_is_viable &&
+                                   s.last_spread_p75 <= cfg_.max_spread_p75_bps;
             const bool sample_ok = s.last_shadow_fills >= cfg_.min_shadow_fills;
 
             if (s.last_spread_median > 10.0 && s.last_bbo_notional < 3000.0) continue;
@@ -365,10 +375,12 @@ void Screener::do_promote() {
             if (!is_active && s.consecutive_good_windows >= 3) {
                 ++n_ready;
                 to_promote.emplace_back(sym, s.ema_edge);
+                s.consecutive_good_windows = 0;   // ← reset: не дублировать promote
             }
             if (is_active && s.consecutive_bad_windows >= 8) {
                 ++n_demote;
                 to_demote.emplace_back(sym, s.last_net_edge);
+                s.consecutive_bad_windows = 0;    // ← reset: не дублировать demote
             }
             if (!is_active && sample_ok) ++n_cand;
         }
@@ -382,11 +394,24 @@ void Screener::do_promote() {
         pqxx::connection conn(conn_str_);
         pqxx::work txn(conn);
         for (const auto& [sym, score] : to_promote) {
-            txn.exec("INSERT INTO mm_symbols (symbol, enabled, qty_usd, max_position_usd, max_hold_sec, min_hs_bps, note) "
-                     "VALUES ($1, TRUE, 15.0, 30.0, 40, NULL, 'shadow-promoted: score=' || $2) "
-                     "ON CONFLICT (symbol) DO UPDATE SET enabled = TRUE, qty_usd = COALESCE(mm_symbols.qty_usd, 15.0), "
-                     "max_position_usd = COALESCE(mm_symbols.max_position_usd, 30.0), max_hold_sec = COALESCE(mm_symbols.max_hold_sec, 40), "
-                     "min_hs_bps = NULL, note = 'shadow-promoted: score=' || $2, updated_at = NOW()", pqxx::params{sym, score});
+            txn.exec(
+                    "INSERT INTO mm_symbols "
+                    "(symbol, enabled, qty_usd, max_position_usd, max_hold_sec, "
+                    " min_hs_bps, note, pilot_started_at) "
+                    "VALUES ($1, TRUE, 6.0, 12.0, 40, 2.0, "
+                    "  'pilot: ema=' || $2, NOW()) "
+                    "ON CONFLICT (symbol) DO UPDATE SET "
+                    "  enabled = TRUE, "
+                    "  qty_usd = 6.0, "
+                    "  max_position_usd = 12.0, "
+                    "  max_hold_sec = COALESCE(mm_symbols.max_hold_sec, 40), "
+                    "  min_hs_bps = 2.0, "
+                    "  pilot_started_at = NOW(), "
+                    "  note = 'pilot-reattempt: ema=' || $2, "
+                    "  updated_at = NOW() "
+                    "WHERE NOT (mm_symbols.note LIKE '%pilot-failed%' "
+                    "       AND mm_symbols.updated_at > NOW() - INTERVAL '24 hours')",
+                    pqxx::params{sym, score});
         }
         for (const auto& [sym, score] : to_demote) {
             txn.exec("UPDATE mm_symbols SET enabled = FALSE, note = COALESCE(note,'') || ' | shadow-demoted: score=' || $2, updated_at = NOW() WHERE symbol = $1", pqxx::params{sym, score});
@@ -421,6 +446,149 @@ SymbolScreenerStats Screener::debug_stats(const std::string& sym) const {
     return it == stats_.end() ? SymbolScreenerStats{} : it->second;
 }
 
+// ============================================================
+// Pilot review — Phase 2: decide graduate vs demote
+// Запускается каждые 5 минут.
+// Логика:
+//   - символов с qty<=2 AND enabled=true — pilot
+//   - считаем median(mk_30s) за последние 30 минут
+//   - n>=20 AND median>0.2 → graduate (qty=15)
+//   - n>=20 AND median<-0.5 → demote (block 24h)
+//   - age>60min AND n<20 → demote (pilot-timeout)
+// ============================================================
+void Screener::do_pilot_review() {
+    if (!cfg_.auto_promote) return;
+
+    struct PilotResult {
+        std::string symbol;
+        int         n_fills;
+        double      med_mk;
+        double      age_min;
+    };
+
+    std::vector<PilotResult> pilots;
+    std::vector<PilotResult> to_graduate;
+    std::vector<PilotResult> to_demote;
+
+    try {
+        pqxx::connection conn(conn_str_);
+        pqxx::work txn(conn);
+
+        auto pr = txn.exec(
+                "SELECT s.symbol, "
+                "  EXTRACT(EPOCH FROM (NOW() - s.pilot_started_at)) / 60.0 AS age_min, "
+                "  COALESCE(COUNT(m.order_id), 0) AS n_fills, "
+                "  COALESCE(percentile_cont(0.5) WITHIN GROUP "
+                "    (ORDER BY m.mk_30s_bps)::numeric, 0) AS med_mk "
+                "FROM mm_symbols s "
+                "LEFT JOIN mm_markouts m ON m.symbol = s.symbol "
+                "  AND m.is_close = FALSE "
+                "  AND m.finalized = TRUE "
+                "  AND m.fill_time_ms > "
+                "      (EXTRACT(EPOCH FROM NOW() - INTERVAL '30 minutes')*1000)::bigint "
+                "WHERE s.enabled = TRUE "
+                "  AND s.qty_usd <= 2.0 "
+                "  AND s.pilot_started_at IS NOT NULL "
+                "GROUP BY s.symbol, s.pilot_started_at");
+
+        for (auto row : pr) {
+            PilotResult res;
+            res.symbol  = row["symbol"].as<std::string>();
+            res.age_min = row["age_min"].as<double>();
+            res.n_fills = row["n_fills"].as<int>();
+            res.med_mk  = row["med_mk"].is_null() ? 0.0 : row["med_mk"].as<double>();
+
+            pilots.push_back(res);
+
+            if (res.n_fills >= 10) {
+                if (res.med_mk > 0.2) {
+                    to_graduate.push_back(res);
+                } else if (res.med_mk < -0.5) {
+                    to_demote.push_back(res);
+                }
+                // иначе — держим pilot (ждём больше данных)
+            } else if (res.age_min > 60.0) {
+                // 60+ минут, меньше 20 fills — не тестируется (низкий fill rate)
+                to_demote.push_back(res);
+            }
+        }
+
+        // Graduate: qty 2 → 15
+        for (const auto& g : to_graduate) {
+            txn.exec(
+                    "UPDATE mm_symbols SET "
+                    "  qty_usd = 15.0, "
+                    "  max_position_usd = 30.0, "
+                    "  note = COALESCE(note,'') || "
+                    "    ' | graduated-pilot: n=' || $2 || ' med_mk=' || ROUND($3::numeric,2), "
+                    "  updated_at = NOW() "
+                    "WHERE symbol = $1",
+                    pqxx::params{g.symbol, g.n_fills, g.med_mk});
+        }
+
+        // Demote: enabled=false
+        for (const auto& d : to_demote) {
+            const char* reason = (d.n_fills < 20) ? "pilot-timeout" : "pilot-failed";
+            txn.exec(
+                    "UPDATE mm_symbols SET "
+                    "  enabled = FALSE, "
+                    "  note = COALESCE(note,'') || "
+                    "    ' | ' || $4 || ': n=' || $2 || ' med_mk=' || ROUND($3::numeric,2), "
+                    "  updated_at = NOW() "
+                    "WHERE symbol = $1",
+                    pqxx::params{d.symbol, d.n_fills, d.med_mk, reason});
+        }
+
+        txn.commit();
+    } catch (const std::exception& e) {
+        std::cerr << "[PILOT] review failed: " << e.what() << "\n";
+        return;
+    }
+
+    // Log
+    std::cout << "[PILOT] active=" << pilots.size()
+              << " graduate=" << to_graduate.size()
+              << " demote=" << to_demote.size() << "\n";
+
+    for (const auto& p : pilots) {
+        const char* status = "hold";
+        if (p.n_fills >= 10 && p.med_mk > 0.2)   status = "GRADUATE";
+        else if (p.n_fills >= 20 && p.med_mk < -0.5) status = "DEMOTE";
+        else if (p.age_min > 60.0 && p.n_fills < 20) status = "TIMEOUT";
+
+        std::cout << "  [PILOT] " << p.symbol
+                  << " n=" << p.n_fills
+                  << " med_mk=" << std::fixed << std::setprecision(2)
+                  << p.med_mk << "bps"
+                  << " age=" << (int)p.age_min << "min"
+                  << " → " << status << "\n"
+                  << std::defaultfloat;
+    }
+
+    for (const auto& g : to_graduate) {
+        std::cout << "  [GRADUATE] " << g.symbol
+                  << " qty 2→15 n=" << g.n_fills
+                  << " med_mk=" << std::fixed << std::setprecision(2)
+                  << g.med_mk << "bps\n" << std::defaultfloat;
+    }
+    for (const auto& d : to_demote) {
+        std::cout << "  [DEMOTE-PILOT] " << d.symbol
+                  << " n=" << d.n_fills
+                  << " med_mk=" << std::fixed << std::setprecision(2)
+                  << d.med_mk << "bps (age=" << (int)d.age_min << "min)\n"
+                  << std::defaultfloat;
+    }
+}
+
+void Screener::schedule_pilot_review() {
+    pilot_timer_.expires_after(std::chrono::seconds(300));   // 5 мин
+    pilot_timer_.async_wait([this](boost::system::error_code ec) {
+        if (ec) return;
+        do_pilot_review();
+        schedule_pilot_review();
+    });
+}
+
 void Screener::start() {
     if (!cfg_.enabled) {
         std::cout << "[Screener] disabled in config, skipping timers\n";
@@ -428,5 +596,10 @@ void Screener::start() {
     }
     schedule_snapshot();
     schedule_promote();
-    std::cout << "[Screener] timers started (snapshot=" << cfg_.snapshot_interval_sec << "s, promote=" << cfg_.promote_interval_sec << "s)\n";
+    schedule_pilot_review();
+    schedule_pg_revaluation();   // ← NEW: Phase 3
+    std::cout << "[Screener] timers started (snapshot="
+              << cfg_.snapshot_interval_sec << "s, promote="
+              << cfg_.promote_interval_sec << "s, pg_reval=300s)\n";
 }
+

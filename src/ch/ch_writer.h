@@ -12,7 +12,7 @@
 
 namespace ch {
 
-    enum Venue : uint8_t { VenueBybit = 0, VenueBitunix = 1, VenueBinance = 2 };
+    enum Venue : uint8_t { VenueBybit = 0, VenueBitunix = 1, VenueBinance = 2, VenueOKX = 3,  };
 
     struct Credentials {
         std::string host     = "localhost";

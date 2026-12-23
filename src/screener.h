@@ -145,7 +145,10 @@ private:
     static double median_of(std::deque<double> buf);
     void compute_snapshot_metrics(SymbolScreenerStats& s) const;
     void persist_snapshot(const std::vector<SymbolScreenerStats>& batch);
-
+    void persist_config();
+    boost::asio::steady_timer pilot_timer_;
+    void schedule_pilot_review();
+    void do_pilot_review();
     boost::asio::io_context& ioc_;
     std::string conn_str_;
     boost::asio::steady_timer snapshot_timer_;

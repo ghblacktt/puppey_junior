@@ -447,7 +447,7 @@ static const std::string& curl_bin() {
     return path;
 }
 
-static std::string popen_curl(const std::string& url, int timeout_sec = 30) {
+static std::string popen_curl(const std::string& url, int timeout_sec = 15) {
     std::string cmd = curl_bin()
                       + " -sS -L --compressed"
                       + " -H 'Accept: application/json'"
@@ -530,7 +530,7 @@ std::vector<std::string> BitunixApiClient::get_available_symbols(
             "https://fapi.bitunix.com/api/v1/futures/market/tickers";
 
     std::cout << "[BitunixAPI] tickers: fetching ALL (no filter)...\n";
-    std::string response = popen_curl(url, 120);
+    std::string response = popen_curl(url, 20);
 
     if (response.empty()) {
         std::cerr << "[BitunixAPI] tickers: empty response\n";

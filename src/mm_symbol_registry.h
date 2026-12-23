@@ -15,6 +15,7 @@ struct MmSymbolConfig {
     double      momentum_weight  = 0.0;
     int max_hold_sec = 0;
     std::string note;
+    bool   is_pilot = false;
 };
 
 // NEW: глобальный конфиг (все поля с дефолтами в коде)

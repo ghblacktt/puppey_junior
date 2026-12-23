@@ -83,9 +83,9 @@ void BitunixPrivateWS::create_ws() {
     websocket::stream_base::timeout t;
     t.handshake_timeout = std::chrono::seconds(30);
     t.idle_timeout      = std::chrono::seconds(600);
-    t.keep_alive_pings  = false;
+    t.keep_alive_pings  = true;
     ws_->set_option(t);
-    beast::get_lowest_layer(*ws_).expires_never();   // ← ДОБАВЬ
+    beast::get_lowest_layer(*ws_).expires_never();
     ws_->set_option(websocket::stream_base::decorator([](websocket::request_type& req) {
         req.set(boost::beast::http::field::user_agent, "HFT-Cpp-PrivateWS");
     }));
@@ -155,18 +155,25 @@ void BitunixPrivateWS::subscribe() {
 
 void BitunixPrivateWS::send_ping() {
     if (!running_ || !ws_) return;
-    uint64_t ts = now_sec();
-    std::ostringstream msg;
-    msg << R"({"op":"ping","ping":)" << ts << "}";
-    ws_->text(true);
-    ws_->async_write(net::buffer(msg.str()),
-                     [self = shared_from_this()](beast::error_code ec, std::size_t) {
-                         if (ec) return;
-                         self->ping_timer_.expires_after(std::chrono::seconds(10));
-                         self->ping_timer_.async_wait([self](beast::error_code ec) {
-                             if (!ec && self->running_) self->send_ping();
-                         });
-                     });
+
+    // WS-level ping (opcode 0x9)
+    ws_->async_ping({}, [self = shared_from_this(), this](beast::error_code ec) {
+        if (ec || !self->running_ || !self->ws_) return;
+
+        // App-level JSON ping
+        uint64_t ts = now_sec();
+        std::ostringstream msg;
+        msg << R"({"op":"ping","ping":)" << ts << "}";
+        self->ws_->text(true);
+        self->ws_->async_write(net::buffer(msg.str()),
+                               [self](beast::error_code ec2, std::size_t) {
+                                   if (ec2 || !self->running_) return;
+                                   self->ping_timer_.expires_after(std::chrono::seconds(20));
+                                   self->ping_timer_.async_wait([self](beast::error_code ec3) {
+                                       if (!ec3 && self->running_) self->send_ping();
+                                   });
+                               });
+    });
 }
 
 void BitunixPrivateWS::on_read(beast::error_code ec, std::size_t bytes) {
