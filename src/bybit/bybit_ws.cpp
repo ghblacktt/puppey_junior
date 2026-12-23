@@ -15,13 +15,20 @@
 #include <tuple>
 #include <unordered_map>
 #include "cross_venue_signal.h"
+#include "sharded_signal_engine.h"
 using arb::IExchange;
+
+static inline uint64_t now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+}
 // ============================================================
 // Constructor — без изменений
 // ============================================================
 BybitWSClient::BybitWSClient(net::io_context& ioc, ssl::context& ctx,
                              const std::vector<std::string>& symbols,
                              OrderExecutor* executor,
+                             net::io_context& pos_ioc,
                              BybitApiClient& api,
                              const std::string& ws_path,
                              bool auxiliary,
@@ -37,11 +44,11 @@ BybitWSClient::BybitWSClient(net::io_context& ioc, ssl::context& ctx,
           position_update_timer_(net::make_strand(ioc)),
           mm_fill_poll_timer_(net::make_strand(ioc)),
           inv_refresh_timer_(net::make_strand(ioc)),
-          pos_manage_timer_(net::make_strand(ioc)),
           reconnect_timer_(net::make_strand(ioc)),
           subscribe_delay_timer_(net::make_strand(ioc)),
           regime_update_timer_(net::make_strand(ioc)),
-          registry_sync_timer_(ioc)
+          registry_sync_timer_(ioc),
+          pos_manage_timer_(pos_ioc)
 {
     for (const auto& symbol : symbols) {
         tickers_[symbol] = std::make_unique<TickerState>(symbol, api_, 1);
@@ -192,9 +199,15 @@ void BybitWSClient::create_mm_for_symbol(const std::string& symbol) {
     double min_qty_safe  = std::max(5.5, step_notional * 1.5);
     double max_qty_safe  = max_position_usd * 0.30;
 
+// Pilot: qty_usd=2 → не clamp'им в 5.5
+    const double min_allowed = sym_cfg.is_pilot ? 1.0 : 5.5;
+
     double qty_usd;
-    if (sym_cfg.qty_usd > 0.0) qty_usd = std::clamp(sym_cfg.qty_usd, 5.5, max_qty_safe);
-    else qty_usd = std::clamp(min_qty_safe, 5.5, max_qty_safe);
+    if (sym_cfg.qty_usd > 0.0) {
+        qty_usd = std::clamp(sym_cfg.qty_usd, min_allowed, max_qty_safe);
+    } else {
+        qty_usd = std::clamp(min_qty_safe, 5.5, max_qty_safe);
+    }
 
     double min_hs;
     if (sym_cfg.min_hs_bps > 0.0) min_hs = sym_cfg.min_hs_bps / 10000.0;
@@ -291,25 +304,162 @@ void BybitWSClient::start_inv_refresh() {
     });
 }
 
+//void BybitWSClient::start_pos_manage() {
+//
+//    static std::atomic<uint64_t> call_count{0};
+//    uint64_t count = call_count.fetch_add(1);
+//
+//    // Логируем каждые 1000 вызовов (раз в 2 секунды), чтобы не спамить
+//    if (count % 1000 == 0) {
+//        std::cout << "[DIAG] start_pos_manage call #" << count
+//                  << " | sharded_engine_ = " << (sharded_engine_ ? "VALID" : "NULL") << "\n";
+//    }
+//
+//    if (sharded_engine_) {
+//        uint64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+//                std::chrono::system_clock::now().time_since_epoch()).count();
+//        sharded_engine_->drain_all(now_ms);
+//    }
+//
+//    if (sharded_engine_) {
+//        uint64_t now_scan = ch::now_ms();
+//        if (now_scan - last_momentum_scan_ms_ > 500) {
+//            last_momentum_scan_ms_ = now_scan;
+//            scan_momentum_candidates();
+//        }
+//    }
+//
+////    if (!mm_initialized_.load(std::memory_order_acquire)) {
+////        pos_manage_timer_.expires_after(std::chrono::milliseconds(2));
+////        pos_manage_timer_.async_wait([this](beast::error_code ec) {
+////            if (!ec) start_pos_manage();
+////        });
+////        return;
+////    }
+//
+//    {
+//        static uint64_t _last_stats = 0;
+//        uint64_t t = ch::now_ms();
+//        if (t - _last_stats > 5'000) {
+//            _last_stats = t;
+//            int fresh = 0, stale = 0, empty = 0;
+//            int b_lt5 = 0, b_5_10 = 0, b_10_20 = 0, b_20_35 = 0, b_35up = 0;
+//
+//            for (auto& [sym, tk] : tickers_) {
+//                uint64_t lu = tk->orderbook.get_last_update_ms();
+//                uint64_t age = (lu > 0 && t > lu) ? (t - lu) : UINT64_MAX;
+//                double mid = tk->orderbook.get_mid_price();
+//                double bb  = tk->orderbook.get_best_bid();
+//                double ba  = tk->orderbook.get_best_ask();
+//                if (mid <= 0 || bb <= 0 || ba <= bb) { empty++; continue; }
+//                if (age > 10'000) { stale++; continue; }
+//                fresh++;
+//
+//                double spread_bps = (ba - bb) / mid * 10000.0;
+//                if      (spread_bps <  5) b_lt5++;
+//                else if (spread_bps < 10) b_5_10++;
+//                else if (spread_bps < 20) b_10_20++;
+//                else if (spread_bps < 35) b_20_35++;
+//                else                      b_35up++;
+//            }
+//            std::cout << "[BOOK-STATS] fresh=" << fresh << " stale=" << stale
+//                      << " empty=" << empty
+//                      << " | spread_bps: <5=" << b_lt5
+//                      << " 5-10=" << b_5_10
+//                      << " 10-20=" << b_10_20
+//                      << " 20-35=" << b_20_35
+//                      << " 35+=" << b_35up
+//                      << " | total=" << tickers_.size() << "\n";
+//        }
+//    }
+//
+//    pos_manage_timer_.expires_after(std::chrono::milliseconds (2));
+//    pos_manage_timer_.async_wait([this](beast::error_code ec) {
+//        if (!ec) start_pos_manage();
+//    });
+//// ═══ MM tick ОТКЛЮЧЕН — arb-only mode ═══
+//// Стратегии существуют только для движков (tp, cluster, hma),
+//// их торговая логика НЕ выполняется.
+////
+//// Если решишь вернуть MM — раскомментируй:
+//// for (auto& [sym, mm] : mm_strategies_) {
+////     if (!mm) continue;
+////     try { mm->tick(); }
+////     catch (const std::exception& e) {
+////         std::cerr << "[MM-TICK] " << sym << " exception: " << e.what() << "\n";
+////     }
+//// }
+//}
+
 void BybitWSClient::start_pos_manage() {
-    if (!mm_initialized_.load(std::memory_order_acquire)) {
-        pos_manage_timer_.expires_after(std::chrono::milliseconds(100));
-        pos_manage_timer_.async_wait([this](beast::error_code ec) {
-            if (!ec) start_pos_manage();
-        });
-        return;
+    // ── 1. Перевзводим таймер В НАЧАЛЕ ───────────────────────────
+    //       Иначе под нагрузкой период = work + 2ms, теряем частоту.
+    pos_manage_timer_.expires_after(std::chrono::milliseconds(2));
+    pos_manage_timer_.async_wait([this](beast::error_code ec) {
+        if (!ec) start_pos_manage();
+    });
+
+    static std::atomic<uint64_t> drain_calls{0};
+    static uint64_t last_rate_ms = 0;
+
+    drain_calls.fetch_add(1, std::memory_order_relaxed);
+
+    if (!sharded_engine_) return;
+
+    uint64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+
+    // ── 2. Drain с catch-up ──────────────────────────────────────
+    //       Если очереди глубокие — делаем несколько проходов,
+    //       но не дольше ~3 мс, чтобы не залипать в этом колбэке.
+    {
+        using clk = std::chrono::steady_clock;
+        const auto budget = std::chrono::milliseconds(3);
+        const auto t0 = clk::now();
+
+        int passes = 0;
+        do {
+            sharded_engine_->drain_all(now_ms);
+            ++passes;
+            if (sharded_engine_->total_queue_depth() < 1000) break;
+        } while (passes < 8 && (clk::now() - t0) < budget);
     }
 
+    uint64_t t = ch::now_ms();
+    if (t - last_rate_ms >= 5000) {
+        uint64_t c = drain_calls.exchange(0);
+        std::cout << "[PERF-DRAIN-RATE] drain_all=" << (c / 5.0)
+                  << "/s qdepth=" << sharded_engine_->total_queue_depth() << "\n";
+        last_rate_ms = t;
+    }
+
+    static uint64_t last_call_ms = 0;
+    if (last_call_ms > 0 && t - last_call_ms > 100) {
+        std::cerr << "[DRAIN-GAP] " << (t - last_call_ms) << "ms\n";
+    }
+    last_call_ms = t;
+
+    // ── 3. Momentum scan (раз в 500 мс) ──────────────────────────
+    {
+        uint64_t now_scan = ch::now_ms();
+        if (now_scan - last_momentum_scan_ms_ > 500) {
+            last_momentum_scan_ms_ = now_scan;
+            scan_momentum_candidates();
+        }
+    }
+
+    // ── 4. Периодическая диагностика ─────────────────────────────
     {
         static uint64_t _last_stats = 0;
         uint64_t t = ch::now_ms();
         if (t - _last_stats > 5'000) {
             _last_stats = t;
+
             int fresh = 0, stale = 0, empty = 0;
             int b_lt5 = 0, b_5_10 = 0, b_10_20 = 0, b_20_35 = 0, b_35up = 0;
 
             for (auto& [sym, tk] : tickers_) {
-                uint64_t lu = tk->orderbook.get_last_update_ms();
+                uint64_t lu  = tk->orderbook.get_last_update_ms();
                 uint64_t age = (lu > 0 && t > lu) ? (t - lu) : UINT64_MAX;
                 double mid = tk->orderbook.get_mid_price();
                 double bb  = tk->orderbook.get_best_bid();
@@ -318,52 +468,44 @@ void BybitWSClient::start_pos_manage() {
                 if (age > 10'000) { stale++; continue; }
                 fresh++;
 
-                double spread_bps = (ba - bb) / mid * 10000.0;
-                if      (spread_bps <  5) b_lt5++;
-                else if (spread_bps < 10) b_5_10++;
-                else if (spread_bps < 20) b_10_20++;
-                else if (spread_bps < 35) b_20_35++;
-                else                      b_35up++;
+                double sp = (ba - bb) / mid * 10000.0;
+                if      (sp <  5) b_lt5++;
+                else if (sp < 10) b_5_10++;
+                else if (sp < 20) b_10_20++;
+                else if (sp < 35) b_20_35++;
+                else              b_35up++;
             }
-            std::cout << "[BOOK-STATS] fresh=" << fresh << " stale=" << stale
+
+            auto depths = sharded_engine_->queue_depths();
+            size_t qdepth_total = 0;
+            for (size_t d : depths) qdepth_total += d;
+
+            ArbLogger* al = sharded_engine_->arb_logger();
+            size_t arb_pending = al ? al->pending()       : 0;
+            size_t arb_dropped = al ? al->total_dropped() : 0;
+
+            std::cout << "[BOOK-STATS] fresh=" << fresh
+                      << " stale=" << stale
                       << " empty=" << empty
-                      << " | spread_bps: <5=" << b_lt5
-                      << " 5-10=" << b_5_10
+                      << " | spread_bps: <5="  << b_lt5
+                      << " 5-10="  << b_5_10
                       << " 10-20=" << b_10_20
                       << " 20-35=" << b_20_35
-                      << " 35+=" << b_35up
-                      << " | total=" << tickers_.size() << "\n";
+                      << " 35+="   << b_35up
+                      << " | total=" << tickers_.size()
+                      << " || qdepth=" << qdepth_total
+                      << " engine=" << sharded_engine_.get()
+                      << " per-shard=[";
+            for (size_t i = 0; i < depths.size(); ++i) {
+                if (i) std::cout << ",";
+                std::cout << depths[i];
+            }
+            std::cout << "]"
+                      << " arb_pending=" << arb_pending
+                      << " arb_dropped=" << arb_dropped
+                      << "\n";
         }
     }
-
-    pos_manage_timer_.expires_after(std::chrono::milliseconds(100));
-    pos_manage_timer_.async_wait([this](beast::error_code ec) {
-        if (ec) return;
-        if (signal_engine_) {
-            uint64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::system_clock::now().time_since_epoch()).count();
-            signal_engine_->drain(now_ms);
-
-            // ── Momentum scanner (раз в 500ms) ──
-            {
-                uint64_t now_scan = ch::now_ms();
-                if (now_scan - last_momentum_scan_ms_ > 1) {
-                    last_momentum_scan_ms_ = now_scan;
-                    scan_momentum_candidates();
-                }
-            }
-        }
-        for (auto& [sym, mm] : mm_strategies_) {
-            if (!mm) continue;
-            try { mm->tick(); }
-            catch (const std::exception& e) {
-                std::cerr << "[MM-TICK] " << sym << " exception: " << e.what() << "\n";
-            } catch (...) {
-                std::cerr << "[MM-TICK] " << sym << " unknown exception\n";
-            }
-        }
-        start_pos_manage();
-    });
 }
 
 void BybitWSClient::poll_mm_fills() {
@@ -806,11 +948,13 @@ void BybitWSClient::process_message(const char* data, std::size_t size) {
                 return;
             }
 
-            if (signal_engine_) {
-                signal_engine_->on_bybit_book(
+            if (sharded_engine_) {
+                uint64_t ts_local = ch::now_ms();
+                sharded_engine_->on_bybit_book(
                         symbol, _bb, _ba,
                         state.orderbook.get_best_bid_size(),
-                        state.orderbook.get_best_ask_size());
+                        state.orderbook.get_best_ask_size(),
+                        ts_local);
             }
 
             if (on_book_update_cb_) on_book_update_cb_(symbol);
@@ -946,6 +1090,8 @@ void BybitWSClient::subscribe_topics() {
 }
 
 void BybitWSClient::reconnect() {
+    std::cerr << "[BYBIT-RECONNECT] attempt=" << reconnect_attempts_
+              << " reason=schedule\n";
     if (reconnecting_) return;
     reconnecting_ = true;
     reconnect_attempts_++;
@@ -1062,7 +1208,7 @@ void BybitWSClient::on_handshake(beast::error_code ec) {
         return;
     }
     reconnect_attempts_ = 0;
-
+    beast::get_lowest_layer(*ws_).expires_never();
     if (!auxiliary_) {
         for (auto& [sym, mm] : mm_strategies_) {
             if (mm) mm->reset_vol_estimator();
@@ -1090,10 +1236,43 @@ void BybitWSClient::on_read(beast::error_code ec, std::size_t bytes_transferred)
 
     auto buffers = buffer_.data();
     if (buffers.size() > 0) {
+        // 1. Парсим сообщение и вызываем callback (on_book_)
         const char* data = static_cast<const char*>(buffers.data());
         process_message(data, buffers.size());
+
+        // 2. НОВОЕ: Мгновенно обрабатываем накопленные в очередях события
     }
     buffer_.consume(bytes_transferred);
+    auto t0 = std::chrono::steady_clock::now();
+    auto t1 = std::chrono::steady_clock::now();
+    auto us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+
+    static std::atomic<uint64_t> calls{0};
+    static std::atomic<uint64_t> sum_us{0};
+    static std::atomic<uint64_t> max_us{0};
+    static std::atomic<uint64_t> last_log_ms{0};
+
+    calls.fetch_add(1, std::memory_order_relaxed);
+    sum_us.fetch_add(us, std::memory_order_relaxed);
+
+    uint64_t prev_max = max_us.load(std::memory_order_relaxed);
+    while (us > prev_max &&
+           !max_us.compare_exchange_weak(prev_max, us)) {}
+
+    uint64_t now = now_ms();
+    uint64_t last = last_log_ms.load(std::memory_order_relaxed);
+
+    if (now - last >= 5000 &&
+        last_log_ms.compare_exchange_strong(last, now)) {
+        uint64_t c = calls.exchange(0);
+        uint64_t s = sum_us.exchange(0);
+        uint64_t m = max_us.exchange(0);
+
+        std::cout << "[PERF-BYBIT-READ] rate=" << (c / 5.0)
+                  << "/s avg=" << (c ? double(s) / c : 0.0)
+                  << "us max=" << m << "us\n";
+    }
+
     ws_->async_read(buffer_,
                     beast::bind_front_handler(&BybitWSClient::on_read, shared_from_this()));
 }
@@ -1591,4 +1770,9 @@ void BybitWSClient::start_registry_sync() {
 
 bool BybitWSClient::has_mm(const std::string& symbol) const {
     return mm_strategies_.count(symbol) > 0;
+}
+
+void BybitWSClient::set_sharded_engine(std::shared_ptr<ShardedSignalEngine> engine) {
+    std::cout << "[BybitWSClient] set_sharded_engine CALLED. Pointer: " << engine.get() << "\n";
+    sharded_engine_ = engine; // <-- ЭТА СТРОКА КРИТИЧЕСКИ ВАЖНА
 }

@@ -252,26 +252,22 @@ void MarketMakingStrategy::close_position_market(double best_bid, double best_as
         close_px = (close_side == "Sell") ? best_bid : best_ask;
     } else {
         // Passive, но подрезаем best — front of queue
-        if (close_side == "Sell") {
-            close_px = best_ask;   // join ask, maker ✓ — правильно
+        if (force_aggressive) {
+            close_px = (close_side == "Sell") ? best_bid : best_ask;   // cross
         } else {
-            close_px = best_bid;   // join bid, maker ✓ — правильно
+            // Passive: амбициознее — на best, но с min tick в сторону spread
+            if (close_side == "Sell") close_px = best_bid;   // cross spread
+            else                       close_px = best_ask;  // cross spread
         }
     }
     close_px = api_.normalize_price(symbol_, close_px);
 
-    std::string close_oid = api_.place_limit_order(symbol_, close_side, close_px, qty, 0, 0, 0);
-
+// ═══ CLOSE через market — гарантированный fill ═══
+// Taker fee 5.5 bps vs pending maker 90 сек → market дешевле
+    std::string close_oid = api_.place_market_order(symbol_, close_side, qty);
     if (close_oid.empty()) {
-        close_fail_streak_++;
-        std::cerr << "[MM] " << symbol_ << " " << reason << " place failed"
-                  << " code=" << api_.last_ret_code()
-                  << " msg=" << api_.last_ret_msg() << "\n";
-        if (close_fail_streak_ >= 3) {
-            close_blocked_until_ = now + 60'000;
-            close_fail_streak_ = 0;
-        }
-        return;
+        // Fallback на лимит если market не сработал
+        close_oid = api_.place_limit_order(symbol_, close_side, close_px, qty, 0, 0, 0);
     }
 
     // ── НЕБЛОКИРУЮЩАЯ проверка: если агрессивный — филл уже случился ──
@@ -815,17 +811,15 @@ auto MarketMakingStrategy::computeQuotePrices(
     bid_price = floorToTick(api_.normalize_price(symbol_, bid_price), tick_size);
     ask_price = ceilToTick (api_.normalize_price(symbol_, ask_price), tick_size);
 
-    // Гарантированно не пересекаем BBO (min 1 тик)
-    if (bid_price >= best_ask) bid_price = best_ask - tick_size;
-    if (ask_price <= best_bid) ask_price = best_bid + tick_size;
-    // Min-abs отступ от BBO
-    const double min_abs_bid = std::max(tick_size * kMinTicksFromTop,
-                                        best_bid * kMinBpsFromTop / kPctToBps);
-    const double min_abs_ask = std::max(tick_size * kMinTicksFromTop,
-                                        best_ask * kMinBpsFromTop / kPctToBps);
-
-    bid_price = std::min(bid_price, floorToTick(best_bid - min_abs_bid, tick_size));
-    ask_price = std::max(ask_price, ceilToTick (best_ask + min_abs_ask, tick_size));
+    // ═══ Phase 2: только crossing protection, без forced min_gap ═══
+    // Раньше min_gap=1 tick отодвигал на best → queue = whole best_size → 0 fills.
+    // Теперь разрешаем котировать НА best_bid/best_ask (queue = bs*0.02 → fills).
+    if (bid_price >= best_ask) {
+        bid_price = best_ask - tick_size;
+    }
+    if (ask_price <= best_bid) {
+        ask_price = best_bid + tick_size;
+    }
 
     return {bid_price, ask_price};
 }
@@ -1742,7 +1736,7 @@ auto MarketMakingStrategy::handleMaxHold(uint64_t now, double mid,
     const double      close_px   = (close_side == "Sell") ? best_ask : best_bid;
     const double      close_qty  = std::abs(inventory_qty_);
 
-    const std::string oid = api_.place_limit_order(symbol_, close_side, close_px, close_qty, 0, 0, 0);
+    const std::string oid = api_.place_market_order(symbol_, close_side, close_qty);
 
     if (!oid.empty()) {
         pending_close_oid_              = oid;

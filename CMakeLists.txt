@@ -9,6 +9,7 @@ set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -glldb")
 find_package(Boost REQUIRED)
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
+find_package(ZLIB REQUIRED)
 # ── Homebrew curl (SDK libcurl на macOS 26 не работает с CF по HTTP/1.1) ──
 set(CURL_HOMEBREW "/opt/homebrew/opt/curl")
 if(NOT EXISTS "${CURL_HOMEBREW}/lib/libcurl.dylib")
@@ -87,6 +88,17 @@ add_executable(bybit_client
         src/symbol_regime.cpp
         src/fill_model.cpp
         src/local_orderbook.cpp
+        src/arb_paper_executor.cpp
+        src/arb_logger.cpp
+        src/okx/okx_public_ws.cpp
+        src/okx/okx_ws_client.cpp
+        src/okx/okx_api_client.cpp
+        src/sharded_signal_engine.cpp
+        src/bingx/bingx_public_ws.cpp
+        src/bingx/bingx_api_client.cpp
+        src/bingx/bingx_private_ws.cpp
+        src/htx/htx_api_client.cpp
+        src/htx/htx_public_ws.cpp
 )
 
 target_include_directories(bybit_client PRIVATE
@@ -107,6 +119,7 @@ target_link_libraries(bybit_client PRIVATE
         curl
         clickhouse-cpp-lib
         /opt/homebrew/opt/libpq/lib/libpq.5.dylib
+        ZLIB::ZLIB
 )
 
 add_executable(tp_shadow
@@ -155,6 +168,7 @@ add_library(bt_core
         src/local_orderbook.cpp
         src/screener.cpp
         src/bybit/bybit_api_client.cpp  # <-- ОБЯЗАТЕЛЬНО ЗДЕСЬ, чтобы Screener его видел
+        src/arb_logger.cpp
 )
 
 target_include_directories(bt_core PUBLIC

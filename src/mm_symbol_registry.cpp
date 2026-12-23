@@ -29,7 +29,8 @@ void MmSymbolRegistry::reload() {
                 "       COALESCE(max_position_usd, 0), "
                 "       COALESCE(momentum_weight, 0), "
                 "       COALESCE(max_hold_sec, 0), "
-                "       COALESCE(note, '') "
+                "       COALESCE(note, ''), "
+                "  (pilot_started_at IS NOT NULL) AS is_pilot "
                 "FROM mm_symbols");
         for (auto row : res) {
             MmSymbolConfig c;
@@ -42,6 +43,7 @@ void MmSymbolRegistry::reload() {
             c.momentum_weight = row[6].as<double>();
             c.max_hold_sec    = row[7].as<int>();
             c.note            = row[8].as<std::string>();
+            c.is_pilot        = row[9].as<bool>();
             new_cache[c.symbol] = c;
         }
 

@@ -39,9 +39,11 @@ using arb::IExchange;
 using arb::PaperExchange;
 using arb::ExchangeExecution;
 class BybitApiClient;
-
+class ShardedSignalEngine;
 class BybitWSClient : public std::enable_shared_from_this<BybitWSClient> {
 public:
+    void set_sharded_engine(std::shared_ptr<ShardedSignalEngine> engine);
+    std::shared_ptr<CrossVenueSignalEngine> signal_engine_;
     void set_ch_writer(std::shared_ptr<ch::Writer> w) { ch_writer_ = std::move(w); }
     void set_on_book_update(std::function<void(const std::string&)> cb) {
         on_book_update_cb_ = std::move(cb);
@@ -71,6 +73,7 @@ public:
     BybitWSClient(net::io_context& ioc, ssl::context& ctx,
                   const std::vector<std::string>& symbols,
                   OrderExecutor* executor,
+                  net::io_context& pos_ioc,        // ← ДОБАВИТЬ
                   BybitApiClient& api,
                   const std::string& ws_path,
                   bool auxiliary,
@@ -83,6 +86,7 @@ public:
         }
         return out;
     }
+    void start_pos_manage();
     void init_mm_strategies(IExchange& exchange);
     void on_paper_fill(const arb::ExchangeExecution& e);
     void set_paper_exchange(PaperExchange* p) { paper_exchange_ = p; }
@@ -107,9 +111,6 @@ public:
     void disable_symbol(const std::string& symbol);
     std::vector<std::string> currently_trading_symbols() const;
     bool has_mm(const std::string& symbol) const;
-    void set_signal_engine(std::shared_ptr<CrossVenueSignalEngine> engine) {
-        signal_engine_ = std::move(engine);
-    }
     // ── Bitunix symbol set (для cross-venue skew) ──
     void set_bitunix_symbols(std::set<std::string> syms) {
         bitunix_symbols_ = std::move(syms);
@@ -119,7 +120,11 @@ public:
     }
     void start_mm_tick();
     void start_registry_sync();
+    void set_signal_engine(std::shared_ptr<CrossVenueSignalEngine> engine) {
+        signal_engine_ = engine;
+    }
 private:
+    std::shared_ptr<ShardedSignalEngine> sharded_engine_;
     net::steady_timer registry_sync_timer_;
     void scan_momentum_candidates();
     uint64_t last_momentum_scan_ms_ = 0;
@@ -129,7 +134,6 @@ private:
     std::string pg_conn_str_;
     std::shared_ptr<ch::Writer> ch_writer_;
     std::set<std::string> bitunix_symbols_;   // пересечение Bybit × Bitunix
-    std::shared_ptr<CrossVenueSignalEngine> signal_engine_;
     std::shared_ptr<BybitTradeWSClient>   trade_ws_;   // NEW
     std::shared_ptr<BybitPrivateWSClient> private_ws_;
     std::shared_ptr<MmSymbolRegistry> mm_registry_;
@@ -153,8 +157,6 @@ private:
     net::steady_timer reconnect_timer_;
     net::steady_timer ping_timer_;
     net::steady_timer subscribe_delay_timer_;
-    net::steady_timer pos_manage_timer_;
-    void start_pos_manage();
     net::steady_timer inv_refresh_timer_;
     void start_inv_refresh();
     BybitApiClient& api_;
@@ -234,4 +236,5 @@ private:
     void create_mm_for_symbol(const std::string& symbol);
     IExchange* exchange_ = nullptr;
     std::unique_ptr<tp::TruePriceEngine> tp_engine_;
+    net::steady_timer pos_manage_timer_;
 };

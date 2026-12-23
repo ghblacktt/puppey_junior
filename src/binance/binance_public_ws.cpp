@@ -4,6 +4,7 @@
 #include <sstream>
 #include <algorithm>
 #include <cstring>
+#include "sharded_signal_engine.h"
 
 BinancePublicWS::BinancePublicWS(net::io_context& ioc, ssl::context& ctx,
                                  const std::vector<std::string>& symbols)
@@ -11,18 +12,38 @@ BinancePublicWS::BinancePublicWS(net::io_context& ioc, ssl::context& ctx,
 {
     json_buffer_.resize(65536 + simdjson::SIMDJSON_PADDING);
 
-    auto make_conn = [&](Channel ch, std::string prefix, std::string sfx) {
-        auto c = std::make_shared<Connection>();
-        c->channel     = ch;
-        c->path_prefix = std::move(prefix);
-        c->suffix      = std::move(sfx);
-        c->reconnect_timer = std::make_unique<net::steady_timer>(net::make_strand(ioc));
-        c->ping_timer      = std::make_unique<net::steady_timer>(net::make_strand(ioc));
-        return c;
-    };
+    // Разбиваем символы на шарды
+    std::vector<std::vector<std::string>> shards;
+    for (size_t i = 0; i < symbols.size(); i += kSymbolsPerShard) {
+        size_t end = std::min(i + kSymbolsPerShard, symbols.size());
+        shards.emplace_back(symbols.begin() + i, symbols.begin() + end);
+    }
 
-    book_conn_  = make_conn(Channel::BookTicker, "/public/", "@bookTicker");
-    trade_conn_ = make_conn(Channel::AggTrade,   "/market/", "@aggTrade");
+    std::cout << "[BinancePubWS] Created " << shards.size()
+              << " shards (" << kSymbolsPerShard << " symbols each)\n";
+
+    // Создаем соединения для каждого шарда
+    for (size_t i = 0; i < shards.size(); ++i) {
+        // Book shard
+        auto book_c = std::make_shared<Connection>();
+        book_c->channel = Channel::BookTicker;
+        book_c->path_prefix = "/public/";
+        book_c->suffix = "@bookTicker";
+        book_c->shard_symbols = shards[i];
+        book_c->reconnect_timer = std::make_unique<net::steady_timer>(net::make_strand(ioc));
+        book_c->ping_timer = std::make_unique<net::steady_timer>(net::make_strand(ioc));
+        book_conns_.push_back(book_c);
+
+        // Trade shard
+        auto trade_c = std::make_shared<Connection>();
+        trade_c->channel = Channel::AggTrade;
+        trade_c->path_prefix = "/market/";
+        trade_c->suffix = "@aggTrade";
+        trade_c->shard_symbols = shards[i];
+        trade_c->reconnect_timer = std::make_unique<net::steady_timer>(net::make_strand(ioc));
+        trade_c->ping_timer = std::make_unique<net::steady_timer>(net::make_strand(ioc));
+        trade_conns_.push_back(trade_c);
+    }
 }
 
 BinancePublicWS::~BinancePublicWS() {
@@ -32,26 +53,82 @@ BinancePublicWS::~BinancePublicWS() {
 void BinancePublicWS::run() {
     running_ = true;
     std::cout << "[BinancePubWS] starting ("
-              << symbols_.size() << " symbols, 2 channels)\n";
-    connect_channel(book_conn_);
-    connect_channel(trade_conn_);
+              << symbols_.size() << " symbols, "
+              << book_conns_.size() << " shards, 2 channels)\n";
+
+    // Подключаем все шарды
+    for (auto& c : book_conns_) {
+        connect_channel(c);
+    }
+    for (auto& c : trade_conns_) {
+        connect_channel(c);
+    }
+    start_watchdog();
+}
+
+void BinancePublicWS::start_watchdog() {
+    watchdog_timer_ = std::make_unique<net::steady_timer>(net::make_strand(ioc_));
+
+    auto check_fn = std::make_shared<std::function<void(boost::system::error_code)>>();
+    *check_fn = [this, check_fn](boost::system::error_code ec) {
+        if (ec || !running_) return;
+
+        uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+
+        auto check_conns = [this, now](std::vector<std::shared_ptr<Connection>>& conns) {
+            for (auto& c : conns) {
+                if (!c || !c->ws) continue;
+
+                // Если нет данных больше 30 секунд — принудительно закрываем
+                if (c->last_data_ms > 0 && (now - c->last_data_ms) > 30000) {
+                    std::cerr << "[BinancePubWS] WATCHDOG: no data for "
+                              << c->suffix << " for " << (now - c->last_data_ms)
+                              << "ms — forcing reconnect\n";
+
+                    beast::error_code ec;
+                    if (c->ws->is_open()) {
+                        c->ws->close(websocket::close_code::normal, ec);
+                    }
+                    c->ws.reset();
+                    schedule_reconnect(c);
+                }
+            }
+        };
+
+        check_conns(book_conns_);
+        check_conns(trade_conns_);
+
+        watchdog_timer_->expires_after(std::chrono::seconds(10));
+        watchdog_timer_->async_wait(*check_fn);
+    };
+
+    watchdog_timer_->expires_after(std::chrono::seconds(10));
+    watchdog_timer_->async_wait(*check_fn);
 }
 
 void BinancePublicWS::stop() {
     if (!running_) return;
     running_ = false;
 
-    for (auto* c : {&book_conn_, &trade_conn_}) {
-        if (!*c) continue;
-        try { (*c)->reconnect_timer->cancel(); } catch (...) {}
-        try { (*c)->ping_timer->cancel(); } catch (...) {}
-        if ((*c)->ws) {
-            beast::error_code ec;
-            try { if ((*c)->ws->is_open())
-                    (*c)->ws->close(websocket::close_code::normal, ec); } catch (...) {}
-            (*c)->ws.reset();
+    auto stop_conns = [](std::vector<std::shared_ptr<Connection>>& conns) {
+        for (auto& c : conns) {
+            if (!c) continue;
+            try { c->reconnect_timer->cancel(); } catch (...) {}
+            try { c->ping_timer->cancel(); } catch (...) {}
+            if (c->ws) {
+                beast::error_code ec;
+                try {
+                    if (c->ws->is_open())
+                        c->ws->close(websocket::close_code::normal, ec);
+                } catch (...) {}
+                c->ws.reset();
+            }
         }
-    }
+    };
+
+    stop_conns(book_conns_);
+    stop_conns(trade_conns_);
     std::cout << "[BinancePubWS] stopped\n";
 }
 
@@ -59,8 +136,7 @@ std::string BinancePublicWS::build_stream_path(const Connection& c) const {
     std::ostringstream ss;
     ss << c.path_prefix << "stream?streams=";
     bool first = true;
-    for (const auto& sym : symbols_) {
-        // Binance streams: lowercase
+    for (const auto& sym : c.shard_symbols) {  // ← Используем shard_symbols, а не symbols_
         std::string lower;
         lower.reserve(sym.size());
         for (char ch : sym) lower.push_back(static_cast<char>(std::tolower(ch)));
@@ -68,11 +144,16 @@ std::string BinancePublicWS::build_stream_path(const Connection& c) const {
         first = false;
         ss << lower << c.suffix;
     }
-    return ss.str();
+
+    std::string path = ss.str();
+    std::cout << "[BinancePubWS] Shard URL length: " << path.length()
+              << " chars (" << c.shard_symbols.size() << " symbols)\n";
+    return path;
 }
 
 void BinancePublicWS::connect_channel(std::shared_ptr<Connection> c) {
     if (!running_) return;
+    if (c->ws) return;
     c->ws = std::make_unique<websocket::stream<beast::ssl_stream<beast::tcp_stream>>>(
             net::make_strand(ioc_), ctx_);
     c->ws->set_option(websocket::stream_base::timeout::suggested(beast::role_type::client));
@@ -120,23 +201,38 @@ void BinancePublicWS::on_ssl_handshake(std::shared_ptr<Connection> c, beast::err
 }
 
 void BinancePublicWS::on_ws_handshake(std::shared_ptr<Connection> c, beast::error_code ec) {
-    if (ec) { schedule_reconnect(c); return; }
+    if (!running_ || !c || !c->ws) return;
+    if (ec) {
+        std::cerr << "[BinancePubWS] handshake error: " << ec.message() << "\n";
+        schedule_reconnect(c);
+        return;
+    }
+
+    // КРИТИЧЕСКИ ВАЖНО: Сброс таймаутов для этого конкретного соединения
+    beast::get_lowest_layer(*c->ws).expires_never();
+
     c->reconnect_attempts = 0;
-    std::cout << "[BinancePubWS] connected (" << c->suffix
-              << ", " << symbols_.size() << " symbols)\n";
+    std::cout << "[BinancePubWS] connected (" << c->suffix << ", "
+              << c->shard_symbols.size() << " symbols)\n";
+
     c->ws->async_read(c->buffer,
-                      [self = shared_from_this(), c](beast::error_code ec, std::size_t bytes) {
-                          self->on_read(c, ec, bytes);
-                      });
+                      beast::bind_front_handler(&BinancePublicWS::on_read, shared_from_this(), c));
+
+    // Запускаем пинг для этого соединения
     send_ping(c);
 }
 
 void BinancePublicWS::on_read(std::shared_ptr<Connection> c, beast::error_code ec,
                               std::size_t bytes) {
     if (ec) { schedule_reconnect(c); return; }
+    c->last_data_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
     auto bufs = c->buffer.data();
     if (bufs.size() > 0) {
+        // 1. Парсим сообщение и вызываем callback (on_book_)
         process_message(c, static_cast<const char*>(bufs.data()), bufs.size());
+
+        // 2. НОВОЕ: Мгновенно обрабатываем накопленные в очередях события
     }
     c->buffer.consume(bytes);
     if (!running_ || !c->ws) return;
@@ -161,14 +257,30 @@ void BinancePublicWS::send_ping(std::shared_ptr<Connection> c) {
 
 void BinancePublicWS::schedule_reconnect(std::shared_ptr<Connection> c) {
     if (!running_) return;
+
+    // ═══ ЗАЩИТА ОТ ДВОЙНОГО ВЫЗОВА ═══
+    if (c->is_reconnecting) return;
+    c->is_reconnecting = true;
+    // ═══════════════════════════════════
+
     c->reconnect_attempts++;
     int delay = std::min(c->reconnect_attempts * 5, 30);
     std::cerr << "[BinancePubWS] " << c->suffix
+              << " (shard " << c->shard_symbols.size() << " syms)"
               << " reconnect in " << delay << "s (attempt "
               << c->reconnect_attempts << ")\n";
+
+    // Закрываем сокет, чтобы прервать текущие операции (если еще не закрыт)
+    if (c->ws && c->ws->is_open()) {
+        beast::error_code ec;
+        c->ws->close(websocket::close_code::normal, ec);
+    }
+    c->ws.reset();
+
     c->reconnect_timer->expires_after(std::chrono::seconds(delay));
     c->reconnect_timer->async_wait(
             [self = shared_from_this(), c](beast::error_code ec) {
+                c->is_reconnecting = false; // Сбрасываем флаг ПЕРЕД подключением
                 if (ec || !self->running_) return;
                 self->connect_channel(c);
             });
@@ -184,7 +296,10 @@ void BinancePublicWS::process_message(std::shared_ptr<Connection> c,
 
     simdjson::dom::parser parser;
     simdjson::dom::element doc;
-    if (parser.parse(json_buffer_.data(), size, size).get(doc) != simdjson::SUCCESS) return;
+    if (parser.parse(json_buffer_.data(), size).get(doc) != simdjson::SUCCESS) {
+        // std::cerr << "[Binance] Parse error in process_message\n"; // Можно раскомментировать для отладки
+        return;
+    }
 
     // For combined streams, extract "data" element
     simdjson::dom::element data_el;
@@ -195,7 +310,18 @@ void BinancePublicWS::process_message(std::shared_ptr<Connection> c,
 
     // Determine channel by "e" field
     std::string_view ev_type;
-    if (data_el["e"].get_string().get(ev_type) != simdjson::SUCCESS) return;
+    if (data_el["e"].get_string().get(ev_type) != simdjson::SUCCESS) {
+        // Это не событие рынка. Проверяем, не ошибка ли это подписки
+        std::string_view result;
+        if (data_el["result"].get_string().get(result) == simdjson::SUCCESS) {
+            std::cout << "[BinancePubWS] Subscribed successfully to " << c->suffix << "\n";
+        }
+        simdjson::dom::object err;
+        if (data_el["error"].get_object().get(err) == simdjson::SUCCESS) {
+            std::cerr << "[BinancePubWS] SUBSCRIPTION ERROR: " << std::string_view(data, size) << "\n";
+        }
+        return;
+    }
 
     if (ev_type == "bookTicker") {
         handle_book_ticker(json_buffer_.data(), size);
@@ -212,7 +338,10 @@ void BinancePublicWS::handle_book_ticker(const char* data, std::size_t size) {
 
     simdjson::dom::parser parser;
     simdjson::dom::element doc;
-    if (parser.parse(json_buffer_.data(), size, size).get(doc) != simdjson::SUCCESS) return;
+    if (parser.parse(json_buffer_.data(), size).get(doc) != simdjson::SUCCESS) {
+        // std::cerr << "[Binance] Parse error in handle_book_ticker\n";
+        return;
+    }
 
     simdjson::dom::element d;
     if (doc["data"].get(d) != simdjson::SUCCESS) d = doc;
@@ -236,7 +365,8 @@ void BinancePublicWS::handle_book_ticker(const char* data, std::size_t size) {
     std::string symbol(sym);
     last_bbo_[symbol] = {bid, ask};
 
-    if (on_book_) on_book_(symbol, bid, ask, bs, as);
+    uint64_t ts_local = ch::now_ms();
+    if (on_book_) on_book_(symbol, bid, ask, bs, as, ts_local);
     if (ch_writer_) {
         ch_writer_->push_book(ch::VenueBinance, symbol,
                               ch::now_ms(), ts_event, bid, ask, bs, as);
@@ -300,4 +430,8 @@ void BinancePublicWS::handle_agg_trade(const char* data, std::size_t size) {
                                tid_hash,
                                bbo_bid, bbo_ask);
     }
+}
+
+void BinancePublicWS::set_sharded_engine(std::shared_ptr<ShardedSignalEngine> engine) {
+    sharded_engine_ = engine;
 }
