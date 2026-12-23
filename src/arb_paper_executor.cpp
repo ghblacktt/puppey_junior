@@ -719,28 +719,21 @@ void ArbPaperExecutor::on_leader_move(
         return;
     }
 
-    // ═══ NEW: Dynamic leader check ═══
-// Если уверенный исторический лидер известен и source_venue != лидер →
-// это скорее всего follower, который догоняет. Лаг уже схлопнулся.
-// Исключение: очень большой move (> override) — может быть локальный
-// уникальный шок, даже если venue обычно не лидер.
+//  leader check ═══
+// Если source_venue != подтверждённый лидер → сигнал слабый (lag схлопнулся).
+// Не skip полностью — вместо этого применяем более строгие фильтры
+// (передаётся через pos.strict_mult).
+    double strict_mult = 1.0;
     if (sharded_engine_) {
         auto* shard = sharded_engine_->get_shard_for_symbol(symbol);
         if (shard) {
             auto [leader_venue, confidence] = shard->get_leader_by_symbol(symbol);
-
             if (leader_venue >= 0 && leader_venue != source_venue) {
-                if (std::abs(move_bps) < cfg_.leader_override_move_bps) {
-                    s_not_leader.fetch_add(1, std::memory_order_relaxed);
-                    {
-                        std::lock_guard lk(mtx_);
-                        stats_.dir_skipped_not_leader++;
-                    }
-                    return;
-                }
+                strict_mult = cfg_.leader_non_leader_lag_mult;
+                s_not_leader.fetch_add(1, std::memory_order_relaxed);
+                std::lock_guard lk(mtx_);
+                stats_.dir_non_leader_signals++;
             }
-            // Если leader_venue == -1 — недостаточно данных, пропускаем как обычно.
-            // Если leader_venue == source_venue — сигнал от лидера, продолжаем.
         }
     }
 
@@ -872,6 +865,7 @@ void ArbPaperExecutor::on_leader_move(
     pos.spread_at_entry_bps = best.actual_lag_bps;
     pos.move_bps = move_bps;
     pos.detected_ms = detected_ms;
+    pos.strict_mult = strict_mult;
 // Lognormal jitter вокруг среднего. Медиана = dir_entry_latency_ms.
     thread_local std::mt19937 lat_rng{std::random_device{}()};
     std::lognormal_distribution<double> lat_dist(
@@ -1032,18 +1026,21 @@ void ArbPaperExecutor::do_directional_check() {
                     continue;
                 }
 
-                // ═══ Check 2: lag still exists at entry ═══
                 const double current_lag_bps = (it->direction > 0)
                                                ? (om_now - fa) / fa * 10000.0
                                                : (fb - om_now) / om_now * 10000.0;
 
-                const double min_lag_bps = std::max(cfg_.dir_min_lag_bps,
-                                                    it->initial_lag_bps * cfg_.dir_min_lag_ratio);
+//  stricter lag thresholds for non-leader signals
+                const double eff_min_lag_bps = cfg_.dir_min_lag_bps * it->strict_mult;
+                const double eff_lag_ratio = std::min(1.0, cfg_.dir_min_lag_ratio * it->strict_mult);
+                const double min_lag_bps = std::max(eff_min_lag_bps,
+                                                    it->initial_lag_bps * eff_lag_ratio);
                 if (current_lag_bps < min_lag_bps) {
                     std::cerr << "[DIR-ENTRY-ABORT] " << it->symbol
                               << " lag gone: " << it->initial_lag_bps
                               << " → " << current_lag_bps
-                              << " (need " << min_lag_bps << ")\n";
+                              << " (need " << min_lag_bps
+                              << (it->strict_mult > 1.0 ? " [non-leader]" : "") << ")\n";
                     it = dir_positions_.erase(it);
                     continue;
                 }
@@ -1056,11 +1053,14 @@ void ArbPaperExecutor::do_directional_check() {
                         cfg_.dir_entry_slippage_base_bps * std::sqrt(size_ratio_est);
                 const double expected_net =
                         current_lag_bps - entry_spread_bps - cfg_.dir_fee_bps - expected_entry_slip;
-                if (expected_net < 0.0) {   // tiny buffer over fee
+                const double min_expected_net = (it->strict_mult > 1.0)
+                                                ? cfg_.dir_non_leader_extra_ev_bps
+                                                : 0.0;
+                if (expected_net < min_expected_net) {
                     std::cerr << "[DIR-ENTRY-ABORT] " << it->symbol
                               << " exp_net=" << expected_net
-                              << " (lag=" << current_lag_bps
-                              << " spread=" << entry_spread_bps << ")\n";
+                              << " (need " << min_expected_net
+                              << (it->strict_mult > 1.0 ? " [non-leader]" : "") << ")\n";
                     it = dir_positions_.erase(it);
                     continue;
                 }
