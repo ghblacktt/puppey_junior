@@ -640,6 +640,7 @@ void ArbPaperExecutor::on_leader_move(
     static std::atomic<uint64_t> s_paused{0};
     static std::atomic<uint64_t> s_blacklisted{0};
     static std::atomic<uint64_t> s_toxic_pause{0};
+    static std::atomic<uint64_t> s_not_leader{0};
     if (!running_) return;
     static std::atomic<uint64_t> last_diag_ms{0};
     static std::atomic<uint64_t> calls{0};
@@ -665,6 +666,7 @@ void ArbPaperExecutor::on_leader_move(
                   << " open_pos=" << s_open_pos.exchange(0)
                   << " passed=" << s_candidates_total.exchange(0)
                   << " cooldown=" << s_cooldown.exchange(0)
+                << " not_leader=" << s_not_leader.exchange(0)
                   << " | p25=" << toxic_tracker_.get_p25()
                 << " pause_until_delta_ms="
                 << (pause_until > now ? (int64_t)(pause_until - now) : 0)
@@ -715,6 +717,31 @@ void ArbPaperExecutor::on_leader_move(
     if (source_name == nullptr) {
         std::cerr << "[DIR] unknown source_venue=" << source_venue << "\n";
         return;
+    }
+
+    // ═══ NEW: Dynamic leader check ═══
+// Если уверенный исторический лидер известен и source_venue != лидер →
+// это скорее всего follower, который догоняет. Лаг уже схлопнулся.
+// Исключение: очень большой move (> override) — может быть локальный
+// уникальный шок, даже если venue обычно не лидер.
+    if (sharded_engine_) {
+        auto* shard = sharded_engine_->get_shard_for_symbol(symbol);
+        if (shard) {
+            auto [leader_venue, confidence] = shard->get_leader_by_symbol(symbol);
+
+            if (leader_venue >= 0 && leader_venue != source_venue) {
+                if (std::abs(move_bps) < cfg_.leader_override_move_bps) {
+                    s_not_leader.fetch_add(1, std::memory_order_relaxed);
+                    {
+                        std::lock_guard lk(mtx_);
+                        stats_.dir_skipped_not_leader++;
+                    }
+                    return;
+                }
+            }
+            // Если leader_venue == -1 — недостаточно данных, пропускаем как обычно.
+            // Если leader_venue == source_venue — сигнал от лидера, продолжаем.
+        }
     }
 
     // ═══ 5. Кандидаты на follower — все исполняемые, кроме лидера ═══
@@ -852,6 +879,12 @@ void ArbPaperExecutor::on_leader_move(
             cfg_.dir_latency_sigma);
     uint64_t entry_latency_ms =
             std::max<uint64_t>(1, (uint64_t)lat_dist(lat_rng));
+    {
+        std::uniform_real_distribution<double> coin_out(0.0, 1.0);
+        if (coin_out(lat_rng) < cfg_.dir_outlier_prob) {
+            entry_latency_ms += cfg_.dir_outlier_extra_ms;
+        }
+    }
     pos.entry_ms = detected_ms + entry_latency_ms;
     pos.expected_exit_ms = pos.entry_ms + cfg_.dir_exit_timeout_ms;
     pos.entry_follower_spread_bps = best.follower_spread_bps;

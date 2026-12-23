@@ -94,6 +94,8 @@ public:
         double arb_top_liq_safety = 0.70;
         double arb_min_order_usd = 10.0;   // skip if computed_size < 50 (убьёт BTWUSDT $0.60)
         double arb_min_liq_usd   = 20.0;   // skip if available_liquidity_usd < 20
+
+        double leader_override_move_bps = 100.0;   // большой move проходит даже от не-лидера
     };
 
 
@@ -124,6 +126,7 @@ public:
         uint64_t dir_skipped_thin = 0;
         double dir_sum_pnl_usd = 0.0;
         uint64_t dir_rejected = 0;
+        uint64_t dir_skipped_not_leader = 0;
     };
 // Called from CrossVenueSignalEngine leader_move_callback
     void on_leader_move(const std::string& symbol, int source_venue, double move_bps,
