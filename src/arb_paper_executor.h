@@ -96,6 +96,14 @@ public:
         double arb_min_liq_usd   = 20.0;   // skip if available_liquidity_usd < 20
 
         double leader_override_move_bps = 100.0;   // большой move проходит даже от не-лидера
+
+        // non-leader → stricter filters ──
+// Если source_venue не является подтверждённым лидером — сигнал слабый
+// (лаг скорее всего схлопнулся), но не игнорируем полностью. Вместо этого
+// требуем больший lag / больший EV, чтобы прошли только сильные сигналы.
+        double leader_non_leader_lag_mult   = 1.5;  // multiplier for dir_min_lag_bps
+        double leader_non_leader_ratio_mult = 1.3;  // multiplier for dir_min_lag_ratio (capped at 1.0)
+        double dir_non_leader_extra_ev_bps  = 2.0;  // extra EV buffer (bps) for non-leader
     };
 
 
@@ -127,6 +135,7 @@ public:
         double dir_sum_pnl_usd = 0.0;
         uint64_t dir_rejected = 0;
         uint64_t dir_skipped_not_leader = 0;
+        uint64_t dir_non_leader_signals = 0;
     };
 // Called from CrossVenueSignalEngine leader_move_callback
     void on_leader_move(const std::string& symbol, int source_venue, double move_bps,
@@ -221,6 +230,7 @@ private:
         double exit_slippage_bps  = 0.0;
         double fill_ratio         = 1.0;
         double filled_usd         = 0.0;   // фактически исполненный размер
+        double strict_mult = 1.0;
     };
 
     // ═══ NEW: per-symbol статистика + global kill-switch ═══
