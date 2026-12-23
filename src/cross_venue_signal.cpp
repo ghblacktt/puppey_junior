@@ -16,6 +16,17 @@ namespace {
     }
 }
 
+static int venue_name_to_id(const char* v) {
+    if (!v) return -1;
+    if (strcmp(v, "binance") == 0) return 0;
+    if (strcmp(v, "bybit")   == 0) return 1;
+    if (strcmp(v, "bitunix") == 0) return 2;
+    if (strcmp(v, "okx")     == 0) return 3;
+    if (strcmp(v, "bingx")   == 0) return 4;
+    if (strcmp(v, "htx")     == 0) return 5;
+    return -1;
+}
+
 namespace {
     // Только эти venue_id имеют право быть Oracle (лидерами)
     // 0 = Binance, 1 = Bybit, 3 = OKX
@@ -49,8 +60,9 @@ void CrossVenueSignalEngine::set_symbols(const std::vector<std::string>& syms) {
     sym_to_idx_.reserve(syms.size());
     idx_to_sym_.reserve(syms.size());
     states_.resize(syms.size());
-    leader_stats_.resize(syms.size());
+    leader_stats_.reserve(syms.size());
     for (size_t i = 0; i < syms.size(); ++i) {
+        leader_stats_.push_back(std::make_unique<LeaderStats>());
         sym_to_idx_[syms[i]] = static_cast<uint32_t>(i);
         idx_to_sym_.push_back(syms[i]);
         states_[i].bybit_flow.set_window(cfg_.flow_window_ms);
@@ -481,6 +493,15 @@ void CrossVenueSignalEngine::apply_book(SymbolState& s, const CvEvent& e, uint64
             while (s.delta_buf.size() > cfg_.delta_window) s.delta_buf.pop_front();
             s.delta_baseline = compute_median_delta(s.delta_buf);
         }
+    }
+
+    // ═══ Universal update: multi-horizon OFI + depth decay ═══
+// Работает для ВСЕХ venue (индексируется по venue_id).
+// Делается независимо от существующих binance/okx специфичных полей.
+    {
+        double tick_ofi = s.ofi_tracker[venue_id].compute_tick(bid, ask, bid_sz, ask_sz);
+        s.mh_ofi[venue_id].update(tick_ofi, e.ts_ms);
+        s.depth_decay[venue_id].update(e.ts_ms, bid, ask, bid_sz, ask_sz);
     }
 }
 
@@ -1398,16 +1419,19 @@ void CrossVenueSignalEngine::on_htx_trade(
 
 void CrossVenueSignalEngine::record_move(
         uint32_t symbol_idx, int venue_id, double move_bps, uint64_t ts_ms) {
-    if (symbol_idx >= leader_stats_.size()) return;
+
+    // Добавлена проверка на nullptr
+    if (symbol_idx >= leader_stats_.size() || !leader_stats_[symbol_idx]) return;
     if (venue_id < 0 || venue_id >= 6) return;
     if (std::abs(move_bps) < cfg_.leader_min_move_bps) return;
 
-    auto& ls = leader_stats_[symbol_idx];
+    // ГЛАВНОЕ ИЗМЕНЕНИЕ: разыменовываем unique_ptr, чтобы получить ссылку на объект
+    auto& ls = *leader_stats_[symbol_idx];
     std::lock_guard lk(ls.mtx);
 
     const uint64_t kWindow = cfg_.leader_event_window_ms;
 
-    // Drop events older than 4× window — сохраняем контекст, но не копим бесконечно
+    // Drop events older than 4× window
     while (!ls.recent_events.empty() &&
            (ts_ms - ls.recent_events.front().ts_ms) > kWindow * 4) {
         ls.recent_events.pop_front();
@@ -1477,24 +1501,31 @@ void CrossVenueSignalEngine::record_move(
     ls.last_compute_ms = ts_ms;
 }
 
-std::pair<int, double> CrossVenueSignalEngine::get_leader(uint32_t symbol_idx) const {
-    if (symbol_idx >= leader_stats_.size()) return {-1, 0.0};
-    const auto& ls = leader_stats_[symbol_idx];
+auto CrossVenueSignalEngine::get_leader(uint32_t symbol_idx) const -> std::pair<int, double> {
+    if (symbol_idx >= leader_stats_.size() || !leader_stats_[symbol_idx]) {
+        return {-1, 0.0};
+    }
+
+    const auto& ls = *leader_stats_[symbol_idx];
     std::lock_guard lk(ls.mtx);
     return {ls.leader_venue, ls.leader_confidence};
 }
 
-std::pair<int, double> CrossVenueSignalEngine::get_leader_by_symbol(
-        const std::string& symbol) const {
+auto CrossVenueSignalEngine::get_leader_by_symbol(
+        const std::string& symbol) const -> std::pair<int, double> {
     auto it = sym_to_idx_.find(symbol);
     if (it == sym_to_idx_.end()) return {-1, 0.0};
     return get_leader(it->second);
 }
 
 std::string CrossVenueSignalEngine::dump_leader_stats(uint32_t symbol_idx) const {
-    if (symbol_idx >= leader_stats_.size()) return "OOB";
-    const auto& ls = leader_stats_[symbol_idx];
+    if (symbol_idx >= leader_stats_.size() || !leader_stats_[symbol_idx]) {
+        return "OOB";
+    }
+
+    const auto& ls = *leader_stats_[symbol_idx];
     std::lock_guard lk(ls.mtx);
+
     std::ostringstream oss;
     oss << "n=" << ls.recent_events.size()
         << " leader=" << ls.leader_venue
@@ -1506,4 +1537,22 @@ std::string CrossVenueSignalEngine::dump_leader_stats(uint32_t symbol_idx) const
     }
     oss << "]";
     return oss.str();
+}
+
+auto CrossVenueSignalEngine::get_toxic_features(
+        const std::string& symbol, const char* venue) const -> CrossVenueSignalEngine::VenueToxicFeatures {
+    VenueToxicFeatures out;
+    auto it = sym_to_idx_.find(symbol);
+    if (it == sym_to_idx_.end()) {
+        return out;
+    }
+    int vid = venue_name_to_id(venue);
+    if (vid < 0 || vid >= 6) {
+        return out;
+    }
+    const auto& s = states_[it->second];
+    out.mh_ofi = s.mh_ofi[vid];
+    out.bid_depth_decay_per_sec = s.depth_decay[vid].bid_decay_usd_per_sec();
+    out.ask_depth_decay_per_sec = s.depth_decay[vid].ask_decay_usd_per_sec();
+    return out;
 }

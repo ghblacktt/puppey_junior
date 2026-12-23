@@ -47,7 +47,7 @@ public:
     void on_okx_trade(const std::string& symbol, double price, double size, bool is_buyer_maker);
     void on_binance_trade(const std::string& symbol, double price, double size, bool is_buyer_maker);
     void on_bitunix_trade(const std::string& symbol, double price, double size, bool is_buyer_maker);
-
+    CrossVenueSignalEngine::VenueToxicFeatures get_toxic_features(const std::string& symbol, const char* venue) const;
     // Настройка
     void set_arb_logger(ArbLogger* logger);
     void set_leader_move_callback(std::function<void(const std::string&, int, double, double, double, uint64_t)> cb);

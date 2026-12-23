@@ -117,6 +117,132 @@ public:
         std::deque<double> ofi_buf;
     };
 
+    // ═══════════════════════════════════════════════════════════════
+// Toxic v2 data structures
+// ═══════════════════════════════════════════════════════════════
+
+// Multi-horizon OFI — exponential moving average of per-tick OFI
+// at 3 time horizons. Более чувствительно чем фиксированный window.
+    struct MultiHorizonOFI {
+        double ema_500ms = 0.0;
+        double ema_2s    = 0.0;
+        double ema_10s   = 0.0;
+        uint64_t last_update_ms = 0;
+
+        void update(double ofi_tick, uint64_t ts_ms) {
+            if (last_update_ms == 0) {
+                ema_500ms = ema_2s = ema_10s = ofi_tick;
+                last_update_ms = ts_ms;
+                return;
+            }
+            double dt = static_cast<double>(ts_ms - last_update_ms);
+            if (dt <= 0) return;
+            auto alpha = [](double dt, double tau) { return 1.0 - std::exp(-dt / tau); };
+            double a500 = alpha(dt, 500.0);
+            double a2s  = alpha(dt, 2000.0);
+            double a10s = alpha(dt, 10000.0);
+            ema_500ms = ema_500ms * (1.0 - a500) + ofi_tick * a500;
+            ema_2s    = ema_2s    * (1.0 - a2s)  + ofi_tick * a2s;
+            ema_10s   = ema_10s   * (1.0 - a10s) + ofi_tick * a10s;
+            last_update_ms = ts_ms;
+        }
+
+        // +1 = all three aligned positive, -1 = all negative, 0 = mixed
+        int alignment() const {
+            if (ema_500ms > 0 && ema_2s > 0 && ema_10s > 0) return +1;
+            if (ema_500ms < 0 && ema_2s < 0 && ema_10s < 0) return -1;
+            return 0;
+        }
+
+        // min |ema| if aligned, else 0
+        double magnitude() const {
+            if (alignment() == 0) return 0.0;
+            return std::min({std::abs(ema_500ms), std::abs(ema_2s), std::abs(ema_10s)});
+        }
+    };
+
+// Rolling depth decay — сколько USD ликвидности "съели" на топе,
+// при неизменной цене (агрессор бьёт в топ, но пока не двигает цену).
+    struct DepthDecayTracker {
+        double prev_bid_price = 0.0, prev_bid_size = 0.0;
+        double prev_ask_price = 0.0, prev_ask_size = 0.0;
+        std::deque<std::pair<uint64_t, double>> bid_events;
+        std::deque<std::pair<uint64_t, double>> ask_events;
+        uint64_t window_ms = 2000;
+
+        void update(uint64_t ts, double bid, double ask, double bid_sz, double ask_sz) {
+            if (prev_bid_price > 0.0) {
+                if (std::abs(ask - prev_ask_price) < 0.0001 * ask) {
+                    double dd = prev_ask_size - ask_sz;
+                    if (dd > 0) ask_events.emplace_back(ts, dd * ask);
+                }
+                if (std::abs(bid - prev_bid_price) < 0.0001 * bid) {
+                    double dd = prev_bid_size - bid_sz;
+                    if (dd > 0) bid_events.emplace_back(ts, dd * bid);
+                }
+            }
+            prev_bid_price = bid; prev_bid_size = bid_sz;
+            prev_ask_price = ask; prev_ask_size = ask_sz;
+            prune(ts);
+        }
+
+        void prune(uint64_t now) {
+            while (!bid_events.empty() && now - bid_events.front().first > window_ms)
+                bid_events.pop_front();
+            while (!ask_events.empty() && now - ask_events.front().first > window_ms)
+                ask_events.pop_front();
+        }
+
+        double bid_decay_usd_per_sec() const {
+            if (bid_events.empty()) return 0.0;
+            uint64_t now = bid_events.back().first;
+            double total = 0.0;
+            for (const auto& e : bid_events) {
+                if (now - e.first > window_ms) break;
+                total += e.second;
+            }
+            return total / (window_ms / 1000.0);
+        }
+
+        double ask_decay_usd_per_sec() const {
+            if (ask_events.empty()) return 0.0;
+            uint64_t now = ask_events.back().first;
+            double total = 0.0;
+            for (const auto& e : ask_events) {
+                if (now - e.first > window_ms) break;
+                total += e.second;
+            }
+            return total / (window_ms / 1000.0);
+        }
+    };
+
+// Per-tick OFI tracker (для unified OFI computation across all venues)
+    struct OFITracker {
+        double last_bid = 0.0, last_ask = 0.0;
+        double last_bid_size = 0.0, last_ask_size = 0.0;
+
+        double compute_tick(double bid, double ask, double bid_sz, double ask_sz) {
+            double ofi = 0.0;
+            if (last_bid > 0.0) {
+                if (bid >= last_bid) ofi += (bid_sz - last_bid_size);
+                else                  ofi -= last_bid_size;
+                if (ask <= last_ask) ofi -= (ask_sz - last_ask_size);
+                else                  ofi += last_ask_size;
+            }
+            last_bid = bid; last_ask = ask;
+            last_bid_size = bid_sz; last_ask_size = ask_sz;
+            double norm = std::max(1.0, (bid_sz + ask_sz) / 2.0);
+            return ofi / norm;
+        }
+    };
+
+// Convenience result type for ArbPaperExecutor
+    struct VenueToxicFeatures {
+        MultiHorizonOFI mh_ofi;
+        double bid_depth_decay_per_sec = 0.0;
+        double ask_depth_decay_per_sec = 0.0;
+    };
+
     struct SymbolState {
         std::deque<std::pair<uint64_t, double>> mid_history;
         std::deque<double> delta_buf;
@@ -273,6 +399,12 @@ public:
         } okx_cusum;
 
         std::vector<VenueState> venues;
+
+        // ═══ Toxic v2 per-venue arrays ═══
+// Индексируются по venue_id: 0=binance, 1=bybit, 2=bitunix, 3=okx, 4=bingx, 5=htx
+        std::array<MultiHorizonOFI, 6>    mh_ofi;
+        std::array<DepthDecayTracker, 6>  depth_decay;
+        std::array<OFITracker, 6>         ofi_tracker;
     };
 
 
@@ -361,7 +493,8 @@ public:
 
     // ── Consumer (MM tick thread): read snapshot, no lock ──
     Signal get_signal(const std::string& symbol) const;
-
+    // ═══ Toxic v2 getters ═══
+    VenueToxicFeatures get_toxic_features(const std::string& symbol, const char* venue) const;
     // ═══ Paper executor: читает текущий spread по символу ═══
 // Thread-safety: вызывается из того же ioc, что drain() — race нет.
 // Возвращает (spread_bps, is_valid).
@@ -508,7 +641,7 @@ private:
                  double spread_bps, uint64_t now,
                  uint32_t pair_key, bool suspicious);
 
-    std::vector<LeaderStats> leader_stats_;
+    std::vector<std::unique_ptr<LeaderStats>> leader_stats_;
 
 
 };

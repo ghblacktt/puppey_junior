@@ -215,3 +215,12 @@ void ShardedSignalEngine::on_bybit_trade(const std::string&, double, double, boo
 void ShardedSignalEngine::on_okx_trade(const std::string&, double, double, bool) {}
 void ShardedSignalEngine::on_binance_trade(const std::string&, double, double, bool) {}
 void ShardedSignalEngine::on_bitunix_trade(const std::string&, double, double, bool) {}
+
+auto ShardedSignalEngine::get_toxic_features(
+        const std::string& symbol, const char* venue) const -> CrossVenueSignalEngine::VenueToxicFeatures {
+    auto* shard = const_cast<ShardedSignalEngine*>(this)->get_shard_for_symbol(symbol);
+    if (shard == nullptr) {
+        return CrossVenueSignalEngine::VenueToxicFeatures{};
+    }
+    return shard->get_toxic_features(symbol, venue);
+}

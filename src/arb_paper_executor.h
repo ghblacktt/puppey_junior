@@ -104,6 +104,13 @@ public:
         double leader_non_leader_lag_mult   = 1.5;  // multiplier for dir_min_lag_bps
         double leader_non_leader_ratio_mult = 1.3;  // multiplier for dir_min_lag_ratio (capped at 1.0)
         double dir_non_leader_extra_ev_bps  = 2.0;  // extra EV buffer (bps) for non-leader
+
+        // ── Toxic v2 ──
+        double dir_toxic_ofi_threshold     = 0.3;     // |follower OFI| > threshold = adverse
+        double dir_toxic_depth_decay_usd   = 2000.0;  // $/sec threshold for "significant" depth decay
+        double dir_toxic_leader_ofi_mag    = 0.1;     // |leader mh_ofi magnitude| threshold
+        double dir_toxic_extra_lag_mult    = 1.5;     // extra strict lag when toxic signal present
+        int    dir_toxic_skip_count        = 2;       // skip entry if >= this many toxic signals
     };
 
 
@@ -136,6 +143,7 @@ public:
         uint64_t dir_rejected = 0;
         uint64_t dir_skipped_not_leader = 0;
         uint64_t dir_non_leader_signals = 0;
+        uint64_t dir_skipped_toxic = 0;
     };
 // Called from CrossVenueSignalEngine leader_move_callback
     void on_leader_move(const std::string& symbol, int source_venue, double move_bps,
@@ -376,4 +384,35 @@ private:
     std::mutex tracker_mtx_;
     mutable std::mutex db_conn_mtx_;
     void ensure_connection_locked();   // must hold db_conn_mtx_
+
+    struct ToxicSignals {
+        bool follower_ofi_adverse   = false;   // follower OFI против нас
+        bool follower_depth_adverse = false;   // ликвидность на adverse стороне съедается
+        bool leader_ofi_adverse     = false;   // leader OFI aligned против нас
+        bool spread_expanded        = false;   // спред расширился > 1.5x
+
+        int count() const {
+            return static_cast<int>(follower_ofi_adverse)
+                   + static_cast<int>(follower_depth_adverse)
+                   + static_cast<int>(leader_ofi_adverse)
+                   + static_cast<int>(spread_expanded);
+        }
+
+        std::string reason_string() const {
+            std::string r;
+            if (follower_ofi_adverse)   r += "ofi,";
+            if (follower_depth_adverse) r += "depth,";
+            if (leader_ofi_adverse)     r += "leader_ofi,";
+            if (spread_expanded)        r += "spread,";
+            if (!r.empty() && r.back() == ',') r.pop_back();
+            return r;
+        }
+    };
+
+    ToxicSignals detect_toxicity(const std::string& symbol,
+                                 const std::string& follower,
+                                 const std::string& leader,
+                                 int direction,
+                                 double current_spread,
+                                 double initial_spread) const;
 };

@@ -666,6 +666,8 @@ void ArbPaperExecutor::on_leader_move(
                   << " open_pos=" << s_open_pos.exchange(0)
                   << " passed=" << s_candidates_total.exchange(0)
                   << " cooldown=" << s_cooldown.exchange(0)
+                                  << " toxic_skip=" << stats_.dir_skipped_toxic
+                                  << " non_leader=" << stats_.dir_non_leader_signals
                 << " not_leader=" << s_not_leader.exchange(0)
                   << " | p25=" << toxic_tracker_.get_p25()
                 << " pause_until_delta_ms="
@@ -819,7 +821,8 @@ void ArbPaperExecutor::on_leader_move(
         if (direction < 0 && (tox > 0.65 || ofi >  0.3)) { s_tox.fetch_add(1, std::memory_order_relaxed); continue; }
 
         // EV
-        double expected_capture = std::min(0.95, lag_bps * 0.85 / (f_spread_bps + 8.0));
+        double expected_capture = std::clamp(
+                lag_bps * 0.85 / (f_spread_bps + 8.0), 0.0, 0.95);
         double gross = lag_bps * expected_capture;
         double size_ratio_est = computed_size / std::max(top_liq_usd, 1.0);
         double entry_slip_est = cfg_.dir_entry_slippage_base_bps * std::sqrt(size_ratio_est);
@@ -1063,6 +1066,43 @@ void ArbPaperExecutor::do_directional_check() {
                               << (it->strict_mult > 1.0 ? " [non-leader]" : "") << ")\n";
                     it = dir_positions_.erase(it);
                     continue;
+                }
+
+                // ═══ NEW: Toxic filter v2 ═══
+// Проверяем adverse-сигналы перед входом:
+// - follower OFI против нас
+// - follower depth decay на adverse стороне
+// - leader multi-horizon OFI aligned против нас
+// - spread expanded
+// Если >= dir_toxic_skip_count — skip. Если 1 — stricter lag.
+                {
+                    auto tox = detect_toxicity(it->symbol, it->follower_venue,
+                                               it->source_venue_name, it->direction,
+                                               entry_spread_bps, it->spread_at_entry_bps);
+                    int tox_count = tox.count();
+
+                    if (tox_count >= cfg_.dir_toxic_skip_count) {
+                        std::cerr << "[DIR-ENTRY-ABORT] " << it->symbol
+                                  << " TOXIC count=" << tox_count
+                                  << " (" << tox.reason_string() << ")\n";
+                        stats_.dir_skipped_toxic++;
+                        it = dir_positions_.erase(it);
+                        continue;
+                    }
+                    if (tox_count == 1) {
+                        // Один adverse-сигнал — применяем stricter lag
+                        // (аналогично variant C, но без strict_mult изменения — просто локально)
+                        // Требуем больший expected_net
+                        if (expected_net < cfg_.dir_non_leader_extra_ev_bps) {
+                            std::cerr << "[DIR-ENTRY-ABORT] " << it->symbol
+                                      << " TOXIC_1 expected_net=" << expected_net
+                                      << " < " << cfg_.dir_non_leader_extra_ev_bps
+                                      << " (" << tox.reason_string() << ")\n";
+                            stats_.dir_skipped_toxic++;
+                            it = dir_positions_.erase(it);
+                            continue;
+                        }
+                    }
                 }
 
                 // ═══ All checks passed — enter ═══
@@ -1618,4 +1658,53 @@ void ArbPaperExecutor::ensure_connection_locked() {
         std::cerr << "[PaperExec] PG reconnect failed: " << e.what() << "\n";
         conn_.reset();
     }
+}
+
+ArbPaperExecutor::ToxicSignals ArbPaperExecutor::detect_toxicity(
+        const std::string& symbol,
+        const std::string& follower,
+        const std::string& leader,
+        int direction,
+        double current_spread,
+        double initial_spread) const {
+    ToxicSignals ts;
+    if (!sharded_engine_) return ts;
+
+    // 1. Follower OFI (existing, single window)
+    {
+        double ofi = sharded_engine_->get_follower_ofi(symbol, follower.c_str());
+        if (direction > 0 && ofi < -cfg_.dir_toxic_ofi_threshold) ts.follower_ofi_adverse = true;
+        if (direction < 0 && ofi >  cfg_.dir_toxic_ofi_threshold) ts.follower_ofi_adverse = true;
+    }
+
+    // 2. Follower depth decay — adverse side
+    // Для LONG (direction>0): adverse = bid being eaten (кто-то продаёт)
+    // Для SHORT (direction<0): adverse = ask being eaten (кто-то покупает)
+    {
+        auto fof = sharded_engine_->get_toxic_features(symbol, follower.c_str());
+        if (direction > 0 && fof.bid_depth_decay_per_sec > cfg_.dir_toxic_depth_decay_usd) {
+            ts.follower_depth_adverse = true;
+        }
+        if (direction < 0 && fof.ask_depth_decay_per_sec > cfg_.dir_toxic_depth_decay_usd) {
+            ts.follower_depth_adverse = true;
+        }
+    }
+
+    // 3. Leader multi-horizon OFI aligned против нас
+    {
+        auto lof = sharded_engine_->get_toxic_features(symbol, leader.c_str());
+        int align = lof.mh_ofi.alignment();
+        double mag = lof.mh_ofi.magnitude();
+        if (mag >= cfg_.dir_toxic_leader_ofi_mag) {
+            if (direction > 0 && align == -1) ts.leader_ofi_adverse = true;
+            if (direction < 0 && align == +1) ts.leader_ofi_adverse = true;
+        }
+    }
+
+    // 4. Spread expanded (existing check)
+    if (current_spread > initial_spread * 1.5) {
+        ts.spread_expanded = true;
+    }
+
+    return ts;
 }
