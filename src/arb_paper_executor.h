@@ -81,7 +81,7 @@ public:
         double dir_max_order_usd     = 200.0;   // upper cap (бывший фикс)
         double dir_min_order_usd     = 10.0;    // floor — skip if size below
         double dir_top_liq_safety    = 0.30;    // take at most 50% of top level
-        double dir_min_top_liq_usd   = 20.0;
+        double dir_min_top_liq_usd   = 120.0;
         double dir_min_lag_ratio          = 0.10;    // lag must retain >= 30% of signal
         double dir_min_lag_bps            = 3.0;    // absolute floor for lag at entry
         double dir_leader_revert_bps      = 50.0;    // abort if leader reverted >= 15 bps
@@ -111,6 +111,15 @@ public:
         double dir_toxic_leader_ofi_mag    = 0.1;     // |leader mh_ofi magnitude| threshold
         double dir_toxic_extra_lag_mult    = 1.5;     // extra strict lag when toxic signal present
         int    dir_toxic_skip_count        = 2;       // skip entry if >= this many toxic signals
+
+        // ── Toxic v2 — расширение ──
+        double dir_toxic_flow_imbalance    = 0.4;    // volume-based flow imbalance threshold
+        double dir_toxic_divergence_bps    = 15.0;   // follower движется против нас > threshold
+
+        // ── TOXIC_EXIT (protective exit) ──
+        int    dir_toxic_exit_count        = 2;     // 2+ adverse signals + we're in red → exit
+        int    dir_toxic_exit_aggressive   = 3;     // 3+ adverse signals → exit even in green
+        double dir_toxic_exit_max_pnl_bps  = 0.0;   // exit only if raw_pnl <= this (0 = "in red")
     };
 
 
@@ -144,6 +153,7 @@ public:
         uint64_t dir_skipped_not_leader = 0;
         uint64_t dir_non_leader_signals = 0;
         uint64_t dir_skipped_toxic = 0;
+        uint64_t dir_toxic_exits = 0;
     };
 // Called from CrossVenueSignalEngine leader_move_callback
     void on_leader_move(const std::string& symbol, int source_venue, double move_bps,
@@ -390,12 +400,16 @@ private:
         bool follower_depth_adverse = false;   // ликвидность на adverse стороне съедается
         bool leader_ofi_adverse     = false;   // leader OFI aligned против нас
         bool spread_expanded        = false;   // спред расширился > 1.5x
+        bool follower_flow_adverse     = false;  // volume-based trade flow imbalance
+        bool cross_venue_divergence    = false;  // follower mid движется против нас
 
         int count() const {
             return static_cast<int>(follower_ofi_adverse)
                    + static_cast<int>(follower_depth_adverse)
                    + static_cast<int>(leader_ofi_adverse)
-                   + static_cast<int>(spread_expanded);
+                   + static_cast<int>(spread_expanded)
+                   + static_cast<int>(follower_flow_adverse)
+                   + static_cast<int>(cross_venue_divergence);
         }
 
         std::string reason_string() const {
@@ -404,6 +418,8 @@ private:
             if (follower_depth_adverse) r += "depth,";
             if (leader_ofi_adverse)     r += "leader_ofi,";
             if (spread_expanded)        r += "spread,";
+            if (follower_flow_adverse)  r += "flow,";
+            if (cross_venue_divergence) r += "diverg,";
             if (!r.empty() && r.back() == ',') r.pop_back();
             return r;
         }
@@ -414,5 +430,7 @@ private:
                                  const std::string& leader,
                                  int direction,
                                  double current_spread,
-                                 double initial_spread) const;
+                                 double initial_spread,
+                                 double follower_mid_now,
+                                 double follower_mid_entry) const;
 };

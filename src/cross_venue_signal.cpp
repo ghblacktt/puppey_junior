@@ -1556,3 +1556,29 @@ auto CrossVenueSignalEngine::get_toxic_features(
     out.ask_depth_decay_per_sec = s.depth_decay[vid].ask_decay_usd_per_sec();
     return out;
 }
+
+double CrossVenueSignalEngine::get_trade_flow_imbalance(
+        const std::string& symbol, const char* venue) const {
+    auto it = sym_to_idx_.find(symbol);
+    if (it == sym_to_idx_.end()) return 0.0;
+    int vid = venue_name_to_id(venue);
+    if (vid < 0 || vid >= 6) return 0.0;
+    const auto& s = states_[it->second];
+
+    // Используем существующие TradeFlow объекты (buy_vol/sell_vol накоплены в apply_trade)
+    const TradeFlow* flow = nullptr;
+    switch (vid) {
+        case 0: flow = &s.binance_flow; break;
+        case 1: flow = &s.bybit_flow;   break;
+        case 2: flow = &s.bitunix_flow; break;
+        case 3: flow = &s.okx_flow;     break;
+        case 4: flow = &s.bingx_flow;   break;
+        case 5: flow = &s.htx_flow;     break;
+        default: return 0.0;
+    }
+    const double buy_v = flow->buy_vol;
+    const double sell_v = flow->sell_vol;
+    const double total = buy_v + sell_v;
+    if (total < 1e-9) return 0.0;
+    return (buy_v - sell_v) / total;
+}

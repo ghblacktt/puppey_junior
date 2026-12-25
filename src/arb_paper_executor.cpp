@@ -1078,7 +1078,8 @@ void ArbPaperExecutor::do_directional_check() {
                 {
                     auto tox = detect_toxicity(it->symbol, it->follower_venue,
                                                it->source_venue_name, it->direction,
-                                               entry_spread_bps, it->spread_at_entry_bps);
+                                               entry_spread_bps, it->spread_at_entry_bps,
+                                               0.0, 0.0);
                     int tox_count = tox.count();
 
                     if (tox_count >= cfg_.dir_toxic_skip_count) {
@@ -1239,6 +1240,32 @@ void ArbPaperExecutor::do_directional_check() {
 //                    do_exit = true;
 //                    reason = "LEADER_REVERTED";
 //                }
+
+                const double follower_mid_entry = (it->follower_bid_entry + it->follower_ask_entry) / 2.0;
+                const double follower_mid_now = (fb + fa) / 2.0;
+                const double entry_spread_bps_now = (fa - fb) / ((fb + fa) / 2.0) * 10000.0;
+                auto tox = detect_toxicity(
+                        it->symbol, it->follower_venue, it->source_venue_name,
+                        it->direction,
+                        entry_spread_bps_now,                 // current spread (follower)
+                        it->entry_follower_spread_bps,    // spread at entry
+                        follower_mid_now,
+                        follower_mid_entry);
+
+                const int tox_count = tox.count();
+
+                // Агрессивный выход: 3+ adverse → выходим даже в плюсе (momentum развернулся)
+                if (tox_count >= cfg_.dir_toxic_exit_aggressive) {
+                    do_exit = true;
+                    reason = "TOXIC_EXIT_AGGR";
+                }
+                    // Обычный выход: 2+ adverse + мы в минусе → выходим (защита от SL)
+                else if (tox_count >= cfg_.dir_toxic_exit_count &&
+                         raw_pnl_bps <= cfg_.dir_toxic_exit_max_pnl_bps) {
+                    do_exit = true;
+                    reason = "TOXIC_EXIT";
+                }
+
                 if (!do_exit && raw_pnl_bps <= -dynamic_stop_bps) {
                     do_exit = true;
                     reason = "STOP_LOSS";
@@ -1635,7 +1662,10 @@ void ArbPaperExecutor::set_sharded_engine(std::shared_ptr<ShardedSignalEngine> e
 void ArbPaperExecutor::schedule_autoblock() {
     autoblock_timer_.expires_after(std::chrono::minutes(5));
     autoblock_timer_.async_wait([this](boost::system::error_code ec) {
-        if (ec || !running_) return;
+        if (ec || !running_) {
+            return;
+        }
+
         try {
             do_autoblock();
         } catch (const std::exception& e) {
@@ -1660,51 +1690,89 @@ void ArbPaperExecutor::ensure_connection_locked() {
     }
 }
 
-ArbPaperExecutor::ToxicSignals ArbPaperExecutor::detect_toxicity(
+auto ArbPaperExecutor::detect_toxicity(
         const std::string& symbol,
         const std::string& follower,
         const std::string& leader,
         int direction,
         double current_spread,
-        double initial_spread) const {
-    ToxicSignals ts;
-    if (!sharded_engine_) return ts;
-
-    // 1. Follower OFI (existing, single window)
-    {
-        double ofi = sharded_engine_->get_follower_ofi(symbol, follower.c_str());
-        if (direction > 0 && ofi < -cfg_.dir_toxic_ofi_threshold) ts.follower_ofi_adverse = true;
-        if (direction < 0 && ofi >  cfg_.dir_toxic_ofi_threshold) ts.follower_ofi_adverse = true;
+        double initial_spread,
+        double follower_mid_now,
+        double follower_mid_entry) const -> ArbPaperExecutor::ToxicSignals {
+    ToxicSignals toxic_signals;
+    if (!sharded_engine_) {
+        return toxic_signals;
     }
 
-    // 2. Follower depth decay — adverse side
-    // Для LONG (direction>0): adverse = bid being eaten (кто-то продаёт)
-    // Для SHORT (direction<0): adverse = ask being eaten (кто-то покупает)
+    // 1. Follower book OFI (existing)
+    {
+        double ofi = sharded_engine_->get_follower_ofi(symbol, follower.c_str());
+        if (direction > 0 && ofi < -cfg_.dir_toxic_ofi_threshold) {
+            toxic_signals.follower_ofi_adverse = true;
+        }
+
+        if (direction < 0 && ofi >  cfg_.dir_toxic_ofi_threshold) {
+            toxic_signals.follower_ofi_adverse = true;
+        }
+    }
+
+    // 2. Follower depth decay (existing)
     {
         auto fof = sharded_engine_->get_toxic_features(symbol, follower.c_str());
         if (direction > 0 && fof.bid_depth_decay_per_sec > cfg_.dir_toxic_depth_decay_usd) {
-            ts.follower_depth_adverse = true;
+            toxic_signals.follower_depth_adverse = true;
         }
+
         if (direction < 0 && fof.ask_depth_decay_per_sec > cfg_.dir_toxic_depth_decay_usd) {
-            ts.follower_depth_adverse = true;
+            toxic_signals.follower_depth_adverse = true;
         }
     }
 
-    // 3. Leader multi-horizon OFI aligned против нас
+    // 3. Leader multi-horizon OFI (existing)
     {
         auto lof = sharded_engine_->get_toxic_features(symbol, leader.c_str());
         int align = lof.mh_ofi.alignment();
         double mag = lof.mh_ofi.magnitude();
         if (mag >= cfg_.dir_toxic_leader_ofi_mag) {
-            if (direction > 0 && align == -1) ts.leader_ofi_adverse = true;
-            if (direction < 0 && align == +1) ts.leader_ofi_adverse = true;
+            if (direction > 0 && align == -1) {
+                toxic_signals.leader_ofi_adverse = true;
+            }
+
+            if (direction < 0 && align == +1) {
+                toxic_signals.leader_ofi_adverse = true;
+            }
         }
     }
 
-    // 4. Spread expanded (existing check)
+    // 4. Spread expanded (existing)
     if (current_spread > initial_spread * 1.5) {
-        ts.spread_expanded = true;
+        toxic_signals.spread_expanded = true;
     }
 
-    return ts;
+    // 5. NEW: Follower trade flow imbalance (volume-based)
+    {
+        double flow_imbalance = sharded_engine_->get_trade_flow_imbalance(symbol, follower.c_str());
+        if (direction > 0 && flow_imbalance < -cfg_.dir_toxic_flow_imbalance) {
+            toxic_signals.follower_flow_adverse = true;
+        }
+
+        if (direction < 0 && flow_imbalance >  cfg_.dir_toxic_flow_imbalance) {
+            toxic_signals.follower_flow_adverse = true;
+        }
+    }
+
+    // 6. NEW: Cross-venue divergence
+    // follower mid движется против нас относительно entry.
+    // Для LONG: follower_mid должен расти. Если падает → adverse.
+    // Для SHORT: follower_mid должен падать. Если растёт → adverse.
+    if (follower_mid_entry > 0.0 && follower_mid_now > 0.0) {
+        double follower_move_bps = (direction > 0)
+                                   ? (follower_mid_now - follower_mid_entry) / follower_mid_entry * 10000.0
+                                   : (follower_mid_entry - follower_mid_now) / follower_mid_entry * 10000.0;
+        if (follower_move_bps < -cfg_.dir_toxic_divergence_bps) {
+            toxic_signals.cross_venue_divergence = true;
+        }
+    }
+
+    return toxic_signals;
 }

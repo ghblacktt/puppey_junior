@@ -224,3 +224,10 @@ auto ShardedSignalEngine::get_toxic_features(
     }
     return shard->get_toxic_features(symbol, venue);
 }
+
+double ShardedSignalEngine::get_trade_flow_imbalance(
+        const std::string& symbol, const char* venue) const {
+    auto* shard = const_cast<ShardedSignalEngine*>(this)->get_shard_for_symbol(symbol);
+    if (!shard) return 0.0;
+    return shard->get_trade_flow_imbalance(symbol, venue);
+}

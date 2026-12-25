@@ -50,8 +50,10 @@ public:
         double   leader_min_move_bps    = 10.0;   // порог значимости move
         uint64_t leader_event_window_ms = 500;    // окно кластеризации событий
         size_t   leader_event_history   = 200;    // rolling history
-        size_t   leader_min_events      = 30;     // минимум событий для уверенности
-        double   leader_min_confidence  = 0.40;   // min wins/total для "confident leader"
+        size_t   leader_min_events      = 10;     // минимум событий для уверенности
+        double   leader_min_confidence  = 0.20;   // min wins/total для "confident leader"
+
+        double flow_min_imbalance_abs = 0.3;   // порог значимости |imbalance|
     };
     struct TradeFlow {
         std::deque<std::pair<uint64_t, double>> trades;
@@ -490,6 +492,9 @@ public:
                       bool is_buyer_maker);
     // ── Consumer (MM tick thread): drain queues, apply to state ──
     void drain(uint64_t now, size_t shard_id = 0);
+    // Trade flow imbalance (volume-weighted, не count)
+// Возвращает (buy_vol - sell_vol) / (buy_vol + sell_vol + eps) ∈ [-1, 1]
+    double get_trade_flow_imbalance(const std::string& symbol, const char* venue) const;
 
     // ── Consumer (MM tick thread): read snapshot, no lock ──
     Signal get_signal(const std::string& symbol) const;

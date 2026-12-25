@@ -466,7 +466,7 @@ int main(int argc, char** argv) {
     paper_exec_cfg.dir_max_order_usd    = 200.0;
     paper_exec_cfg.dir_min_order_usd    = 10.0;     // paper: low floor
     paper_exec_cfg.dir_top_liq_safety   = 0.30;
-    paper_exec_cfg.dir_min_top_liq_usd  = 250.0;    // было 300, стало 100
+    paper_exec_cfg.dir_min_top_liq_usd  = 120.0;    // было 300, стало 100
 
 // ═══ Pre-entry checks ═══
     paper_exec_cfg.dir_min_lag_ratio        = 0.10;
