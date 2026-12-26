@@ -101,6 +101,10 @@ add_executable(bybit_client
         src/htx/htx_public_ws.cpp
         src/TimeDecayStats.cpp
         src/time_decay_stats.h
+        src/strategy_filters.cpp
+        src/shared_state.cpp
+        src/paper_order_router.cpp
+        src/live_order_router.cpp
 )
 
 target_include_directories(bybit_client PRIVATE

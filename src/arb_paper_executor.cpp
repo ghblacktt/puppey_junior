@@ -5,7 +5,13 @@
 #include <random>
 #include <unordered_set>
 #include "arb_paper_executor.h"
-
+#include "set"
+#include <cstring>
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include "paper_order_router.h"
+#include "paper_execution_model.h"
 
 namespace {
 
@@ -23,53 +29,6 @@ namespace {
 //   order_size_usd:   желаемый размер в USD
 //   direction:        +1 = бьём ask (long entry / short exit)
 //                     -1 = бьём bid (short entry / long exit)
-    ExecutionFill model_taker_execution(
-            double bbo_px,
-            double top_liq_usd,
-            double order_size_usd,
-            int direction,
-            double base_slippage_bps,
-            double max_fill_multiplier,
-            double reject_prob,
-            std::mt19937& rng) {
-
-        ExecutionFill out;
-
-        if (bbo_px <= 0.0 || top_liq_usd <= 0.0 || order_size_usd <= 0.0) {
-            out.rejected = true;
-            out.reject_reason = "INVALID_PARAMS";
-            return out;
-        }
-
-        // 1. Reject
-        std::uniform_real_distribution<double> coin(0.0, 1.0);
-        if (coin(rng) < reject_prob) {
-            out.rejected = true;
-            out.reject_reason = "REJECTED_BY_EXCHANGE";
-            return out;
-        }
-
-        // 2. Partial fill
-        double max_fillable_usd = top_liq_usd * max_fill_multiplier;
-        out.fill_ratio = (order_size_usd > max_fillable_usd)
-                         ? max_fillable_usd / order_size_usd
-                         : 1.0;
-
-        // 3. Slippage — sqrt model: растёт с потреблённой долей топа
-        double effective_size_usd = order_size_usd * out.fill_ratio;
-        double size_ratio = effective_size_usd / std::max(top_liq_usd, 1.0);
-        out.slippage_bps = std::min(15.0, base_slippage_bps * std::sqrt(size_ratio));
-
-        // 4. Fill price (slippage делает цену ХУЖЕ)
-        if (direction > 0) {
-            // бьём ask → fill выше
-            out.fill_px = bbo_px * (1.0 + out.slippage_bps / 10000.0);
-        } else {
-            // бьём bid → fill ниже
-            out.fill_px = bbo_px * (1.0 - out.slippage_bps / 10000.0);
-        }
-        return out;
-    }
 
 } // namespace
 
@@ -82,6 +41,7 @@ ArbPaperExecutor::ArbPaperExecutor(net::io_context& ioc,
           pg_conn_str_(pg_conn_str),
           dir_timer_(ioc),
           cfg_(cfg),
+          filters_(cfg),
           mm_timer_(ioc)
 {
     pending_.reserve(4096);
@@ -95,6 +55,16 @@ ArbPaperExecutor::ArbPaperExecutor(net::io_context& ioc,
 
 void ArbPaperExecutor::start() {
     running_ = true;
+
+    // ═══ Router: paper если не установлен ═══
+    if (!router_) {
+        router_ = std::make_unique<arb::PaperOrderRouter>(ioc_);
+        router_->set_on_update([this](const arb::OrderUpdate& u) {
+            // Callback приходит на ioc_ thread (post из router)
+            on_order_update(u);
+        });
+        std::cout << "[PaperExec] PaperOrderRouter created\n";
+    }
 
     // ── Load blacklist (mutex для безопасности, хотя threads ещё не стартовали)
     {
@@ -172,7 +142,7 @@ void ArbPaperExecutor::on_opportunity(const ArbLogger::Opportunity& opp) {
     // ═══ Построение PendingExec — вне лока ═══
     thread_local std::mt19937 latency_rng{std::random_device{}()};
     std::lognormal_distribution<double> latency_dist(
-            std::log(cfg_.execution_latency_ms), 0.5);
+            std::log(cfg_.paper.execution_latency_ms), 0.5);
     uint64_t actual_latency = static_cast<uint64_t>(latency_dist(latency_rng));
 
     PendingExec pe;
@@ -423,7 +393,7 @@ void ArbPaperExecutor::tick() {
                     filled = true;
 
                     // ═══ HEDGE FAILURE ═══
-                    if (dist(rng) < cfg_.hedge_fail_pct) {   // теперь 0.02
+                    if (dist(rng) < cfg_.paper.hedge_fail_pct) {   // теперь 0.02
                         hedge_failed = true;
                         // FIX: было -(spread_at_exec + 20.0). Реалистично: теряем половину
                         // спреда (закрываем заполненную ногу) + slippage ~10 bps.
@@ -453,7 +423,7 @@ void ArbPaperExecutor::tick() {
             record.direction = pe.direction;
             record.detected_ms = pe.detected_ms;
             record.exec_at_ms = pe.exec_at_ms;
-            record.latency_ms = cfg_.execution_latency_ms;
+            record.latency_ms = cfg_.paper.execution_latency_ms;
             record.spread_at_detect = pe.spread_at_detect;
             record.spread_at_exec = spread_at_exec;
             record.realized_pnl = realized_pnl;
@@ -733,7 +703,7 @@ void ArbPaperExecutor::on_leader_move(
         if (shard) {
             auto [leader_venue, confidence] = shard->get_leader_by_symbol(symbol);
             if (leader_venue >= 0 && leader_venue != source_venue) {
-                strict_mult = cfg_.leader_non_leader_lag_mult;
+                strict_mult = cfg_.dir_non_leader_lag_mult;
                 s_not_leader.fetch_add(1, std::memory_order_relaxed);
                 std::lock_guard lk(mtx_);
                 stats_.dir_non_leader_signals++;
@@ -874,14 +844,14 @@ void ArbPaperExecutor::on_leader_move(
 // Lognormal jitter вокруг среднего. Медиана = dir_entry_latency_ms.
     thread_local std::mt19937 lat_rng{std::random_device{}()};
     std::lognormal_distribution<double> lat_dist(
-            std::log(std::max(1.0, static_cast<double>(cfg_.dir_entry_latency_ms))),
-            cfg_.dir_latency_sigma);
+            std::log(std::max(1.0, static_cast<double>(cfg_.paper.dir_entry_latency_ms))),
+            cfg_.paper.dir_latency_sigma);
     uint64_t entry_latency_ms =
             std::max<uint64_t>(1, (uint64_t)lat_dist(lat_rng));
     {
         std::uniform_real_distribution<double> coin_out(0.0, 1.0);
-        if (coin_out(lat_rng) < cfg_.dir_outlier_prob) {
-            entry_latency_ms += cfg_.dir_outlier_extra_ms;
+        if (coin_out(lat_rng) < cfg_.paper.dir_outlier_prob) {
+            entry_latency_ms += cfg_.paper.dir_outlier_extra_ms;
         }
     }
     pos.entry_ms = detected_ms + entry_latency_ms;
@@ -929,7 +899,6 @@ void ArbPaperExecutor::do_directional_check() {
     const uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
 
-    std::vector<std::pair<DirectionalPosition, std::pair<double, std::string>>> exit_info;
     static std::atomic<uint64_t> ticks{0};
     static std::atomic<uint64_t> last_ms{0};
     ticks.fetch_add(1, std::memory_order_relaxed);
@@ -937,516 +906,259 @@ void ArbPaperExecutor::do_directional_check() {
     if (now - lm >= 5000 && last_ms.compare_exchange_strong(lm, now)) {
         std::cerr << "[DIR-CHECK-RATE] " << (ticks.exchange(0) / 5.0) << " ticks/s\n";
     }
-    {
-        std::lock_guard lk(mtx_);
 
-        // FIX: глобальный kill-check вынесен из цикла по позициям — теперь
-        // срабатывает даже когда мы flat (раньше пропускался, если dir_positions_ пуст).
-        while (!recent_pnls_.empty() &&
-               now - recent_pnls_.front().first > cfg_.dir_global_kill_window_ms) {
-            recent_pnls_.pop_front();
-        }
-        double recent_sum = 0.0;
-        for (const auto& p : recent_pnls_) {
-            recent_sum += p.second;
-        }
+    std::lock_guard lk(mtx_);
 
-        if (recent_pnls_.size() >= 3 && recent_sum < cfg_.dir_global_kill_bps) {
-            strategy_pause_until_ms_.store(now + cfg_.dir_global_kill_pause_ms,
-                                           std::memory_order_relaxed);
-            std::cerr << "[DIR-GLOBAL-KILL] sum=" << recent_sum
-                      << " bps over " << recent_pnls_.size() << " trades — pause "
-                      << (cfg_.dir_global_kill_pause_ms / 1000) << "s\n";
-            recent_pnls_.clear();
-        }
+    // ═══ Global kill check (как в paper) ═══
+    while (!recent_pnls_.empty() &&
+           now - recent_pnls_.front().first > cfg_.dir_global_kill_window_ms) {
+        recent_pnls_.pop_front();
+    }
+    double recent_sum = 0.0;
+    for (const auto& p : recent_pnls_) recent_sum += p.second;
 
-        auto it = dir_positions_.begin();
-        while (it != dir_positions_.end()) {
+    if (recent_pnls_.size() >= 3 && recent_sum < cfg_.dir_global_kill_bps) {
+        strategy_pause_until_ms_.store(now + cfg_.dir_global_kill_pause_ms,
+                                       std::memory_order_relaxed);
+        std::cerr << "[DIR-GLOBAL-KILL] sum=" << recent_sum
+                  << " bps over " << recent_pnls_.size() << " trades — pause "
+                  << (cfg_.dir_global_kill_pause_ms / 1000) << "s\n";
+        recent_pnls_.clear();
+    }
+
+    auto it = dir_positions_.begin();
+    while (it != dir_positions_.end()) {
+        // ═══════════════════════════════════════════════════════════
+        // IDLE: ждём entry_ms, проверяем фильтры, submit
+        // ═══════════════════════════════════════════════════════════
+        if (it->state == PosState::IDLE) {
             if (now < it->entry_ms) { ++it; continue; }
-
-            // FIX: пауза теперь проверяется ТОЛЬКО в блоке входа (ниже).
-            // Открытые позиции продолжают управляться: exit, markout, запись в БД.
-            // Раньше пауза «замораживала» позиции на 15 мин без exit-логики.
-
-            auto [fb, fa] = sharded_engine_->get_venue_bbo(it->symbol, it->follower_venue.c_str());
-            if (fb <= 0.0 || fa <= 0.0) { ++it; continue; }
-
-            if (!it->entered) {
-
-                if (now < strategy_pause_until_ms_.load(std::memory_order_relaxed)) {
-                    ++it; continue;
-                }
-
-                auto fbbo = sharded_engine_->get_venue_bbo_full(
-                        it->symbol, it->follower_venue.c_str());
-                if (fbbo.bid <= 0.0 || fbbo.ask <= 0.0) {
-                    it = dir_positions_.erase(it);
-                    continue;
-                }
-
-                const double bid_liq_usd = fbbo.bid_size * fbbo.bid;
-                const double ask_liq_usd = fbbo.ask_size * fbbo.ask;
-                const double top_liq_usd = std::min(bid_liq_usd, ask_liq_usd);
-
-                if (top_liq_usd < cfg_.dir_min_top_liq_usd) {
-                    std::cerr << "[DIR-ENTRY-ABORT] " << it->symbol
-                              << " top_liq=$" << top_liq_usd
-                              << " < $" << cfg_.dir_min_top_liq_usd << "\n";
-                    stats_.dir_aborted_thin++;
-                    it = dir_positions_.erase(it);
-                    continue;
-                }
-
-                const double computed_size = std::min(cfg_.dir_max_order_usd,
-                                                      top_liq_usd * cfg_.dir_top_liq_safety);
-                if (computed_size < cfg_.dir_min_order_usd) {
-                    std::cerr << "[DIR-ENTRY-ABORT] " << it->symbol
-                              << " size=$" << computed_size
-                              << " < $" << cfg_.dir_min_order_usd
-                              << " (top_liq=$" << top_liq_usd << ")\n";
-                    stats_.dir_aborted_thin++;               // ← БЕЗ lock_guard
-                    it = dir_positions_.erase(it);
-                    continue;
-                }
-
-                // ═══ Store size — PnL bps will use it for $ conversion ═══
-                it->order_size_usd = computed_size;
-                // ═══ Check 1: leader hasn't reverted since signal ═══
-                auto obbo = sharded_engine_->get_venue_bbo_full(
-                        it->symbol, it->source_venue_name.c_str());
-                if (obbo.bid <= 0.0 || obbo.ask <= 0.0) {
-                    it = dir_positions_.erase(it);
-                    continue;
-                }
-                const double om_now = (obbo.bid + obbo.ask) / 2.0;
-                const double leader_move_since_signal = (it->direction > 0)
-                                                        ? (om_now - it->oracle_mid_entry) / it->oracle_mid_entry * 10000.0
-                                                        : (it->oracle_mid_entry - om_now) / it->oracle_mid_entry * 10000.0;
-
-                if (leader_move_since_signal < -cfg_.dir_leader_revert_bps) {
-                    std::cerr << "[DIR-ENTRY-ABORT] " << it->symbol
-                              << " leader reverted " << leader_move_since_signal << "bps"
-                              << " (thr=-" << cfg_.dir_leader_revert_bps << ")\n";
-                    it = dir_positions_.erase(it);
-                    continue;
-                }
-
-                const double current_lag_bps = (it->direction > 0)
-                                               ? (om_now - fa) / fa * 10000.0
-                                               : (fb - om_now) / om_now * 10000.0;
-
-//  stricter lag thresholds for non-leader signals
-                const double eff_min_lag_bps = cfg_.dir_min_lag_bps * it->strict_mult;
-                const double eff_lag_ratio = std::min(1.0, cfg_.dir_min_lag_ratio * it->strict_mult);
-                const double min_lag_bps = std::max(eff_min_lag_bps,
-                                                    it->initial_lag_bps * eff_lag_ratio);
-                if (current_lag_bps < min_lag_bps) {
-                    std::cerr << "[DIR-ENTRY-ABORT] " << it->symbol
-                              << " lag gone: " << it->initial_lag_bps
-                              << " → " << current_lag_bps
-                              << " (need " << min_lag_bps
-                              << (it->strict_mult > 1.0 ? " [non-leader]" : "") << ")\n";
-                    it = dir_positions_.erase(it);
-                    continue;
-                }
-
-                // ═══ Check 3: expected profit at entry covers fee ═══
-                const double entry_spread_bps = (fa - fb) / ((fb + fa) / 2.0) * 10000.0;
-// Ожидаемый slippage на входе — та же sqrt-модель
-                const double size_ratio_est    = computed_size / std::max(top_liq_usd, 1.0);
-                const double expected_entry_slip =
-                        cfg_.dir_entry_slippage_base_bps * std::sqrt(size_ratio_est);
-                const double expected_net =
-                        current_lag_bps - entry_spread_bps - cfg_.dir_fee_bps - expected_entry_slip;
-                const double min_expected_net = (it->strict_mult > 1.0)
-                                                ? cfg_.dir_non_leader_extra_ev_bps
-                                                : 0.0;
-                if (expected_net < min_expected_net) {
-                    std::cerr << "[DIR-ENTRY-ABORT] " << it->symbol
-                              << " exp_net=" << expected_net
-                              << " (need " << min_expected_net
-                              << (it->strict_mult > 1.0 ? " [non-leader]" : "") << ")\n";
-                    it = dir_positions_.erase(it);
-                    continue;
-                }
-
-                // ═══ NEW: Toxic filter v2 ═══
-// Проверяем adverse-сигналы перед входом:
-// - follower OFI против нас
-// - follower depth decay на adverse стороне
-// - leader multi-horizon OFI aligned против нас
-// - spread expanded
-// Если >= dir_toxic_skip_count — skip. Если 1 — stricter lag.
-                {
-                    auto tox = detect_toxicity(it->symbol, it->follower_venue,
-                                               it->source_venue_name, it->direction,
-                                               entry_spread_bps, it->spread_at_entry_bps,
-                                               0.0, 0.0);
-                    int tox_count = tox.count();
-
-                    if (tox_count >= cfg_.dir_toxic_skip_count) {
-                        std::cerr << "[DIR-ENTRY-ABORT] " << it->symbol
-                                  << " TOXIC count=" << tox_count
-                                  << " (" << tox.reason_string() << ")\n";
-                        stats_.dir_skipped_toxic++;
-                        it = dir_positions_.erase(it);
-                        continue;
-                    }
-                    if (tox_count == 1) {
-                        // Один adverse-сигнал — применяем stricter lag
-                        // (аналогично variant C, но без strict_mult изменения — просто локально)
-                        // Требуем больший expected_net
-                        if (expected_net < cfg_.dir_non_leader_extra_ev_bps) {
-                            std::cerr << "[DIR-ENTRY-ABORT] " << it->symbol
-                                      << " TOXIC_1 expected_net=" << expected_net
-                                      << " < " << cfg_.dir_non_leader_extra_ev_bps
-                                      << " (" << tox.reason_string() << ")\n";
-                            stats_.dir_skipped_toxic++;
-                            it = dir_positions_.erase(it);
-                            continue;
-                        }
-                    }
-                }
-
-                // ═══ All checks passed — enter ═══
-// ═══ All checks passed — model realistic execution ═══
-                thread_local std::mt19937 entry_rng{std::random_device{}()};
-                const double bbo_hit_px = (it->direction > 0) ? fa : fb;
-
-                auto entry_fill = model_taker_execution(
-                        bbo_hit_px, top_liq_usd, computed_size,
-                        it->direction,
-                        cfg_.dir_entry_slippage_base_bps,
-                        cfg_.dir_max_fill_multiplier,
-                        cfg_.dir_reject_prob,
-                        entry_rng);
-
-                if (entry_fill.rejected) {
-                    std::cerr << "[DIR-ENTRY-REJECT] " << it->symbol
-                              << " reason=" << entry_fill.reject_reason << "\n";
-                    stats_.dir_rejected++;
-                    it = dir_positions_.erase(it);
-                    continue;
-                }
-
-                if (entry_fill.fill_ratio < cfg_.dir_min_fill_ratio) {
-                    std::cerr << "[DIR-ENTRY-ABORT] " << it->symbol
-                              << " partial fill too low: " << entry_fill.fill_ratio
-                              << " (order=$" << computed_size
-                              << " top_liq=$" << top_liq_usd << ")\n";
-                    stats_.dir_rejected++;
-                    it = dir_positions_.erase(it);
-                    continue;
-                }
-
-                it->follower_bid_entry    = fb;
-                it->follower_ask_entry    = fa;
-                it->entry_px              = entry_fill.fill_px;
-                it->entry_slippage_bps    = entry_fill.slippage_bps;
-                it->fill_ratio            = entry_fill.fill_ratio;
-                it->filled_usd            = computed_size * entry_fill.fill_ratio;
-                const double m            = (fb + fa) / 2.0;
-                it->entry_follower_spread_bps = m > 0 ? (fa - fb) / m * 10000.0 : 0.0;
-                it->entered = true;
-
-                std::cout << "[DIR-ENTRY] " << it->symbol
-                          << " dir=" << it->direction
-                          << " fill_px=" << it->entry_px
-                          << " slip=" << it->entry_slippage_bps << "bps"
-                          << " fill_ratio=" << it->fill_ratio << "\n";
+            if (now < strategy_pause_until_ms_.load(std::memory_order_relaxed)) {
+                ++it; continue;
             }
 
-            const double actual_entry_px = it->entry_px;
-            const double exit_px = (it->direction > 0) ? fb : fa;
-            const double current_follower_mid = (fb + fa) / 2.0;
-
-            auto [oracle_bid_now, oracle_ask_now] = sharded_engine_->get_venue_bbo(
+            auto fbbo = sharded_engine_->get_venue_bbo_full(
+                    it->symbol, it->follower_venue.c_str());
+            if (fbbo.bid <= 0.0 || fbbo.ask <= 0.0) {
+                it = dir_positions_.erase(it);
+                continue;
+            }
+            auto obbo = sharded_engine_->get_venue_bbo_full(
                     it->symbol, it->source_venue_name.c_str());
-            const double oracle_mid_now = (oracle_bid_now + oracle_ask_now) / 2.0;
 
-            // Защита от деления на ноль
-            const double safe_exit_px = (exit_px > 0.0) ? exit_px : 1.0;
-            const double safe_binance_mid = (oracle_mid_now > 0.0) ? oracle_mid_now : 1.0;
-            const double safe_entry_px = (actual_entry_px > 0.0) ? actual_entry_px : 1.0;
-            const double safe_entry_mid = (it->oracle_mid_entry > 0.0) ? it->oracle_mid_entry : 1.0;
+            const double fb = fbbo.bid;
+            const double fa = fbbo.ask;
 
-            const double current_lag_bps = (it->direction > 0)
-                                           ? (safe_binance_mid - safe_exit_px) / safe_exit_px * 10000.0
-                                           : (safe_exit_px - safe_binance_mid) / safe_binance_mid * 10000.0;
+            arb::EntryInput ein;
+            ein.symbol            = it->symbol;
+            ein.direction         = it->direction;
+            ein.follower_venue    = it->follower_venue;
+            ein.source_venue_name = it->source_venue_name;
+            ein.oracle_mid_entry  = it->oracle_mid_entry;
+            ein.initial_lag_bps   = it->initial_lag_bps;
+            ein.strict_mult       = it->strict_mult;
+            ein.follower_bbo      = {fb, fa, fbbo.bid_size, fbbo.ask_size, fbbo.ts_ms};
+            ein.leader_bbo        = {obbo.bid, obbo.ask, obbo.bid_size, obbo.ask_size, obbo.ts_ms};
+
+            auto tox = detect_toxicity(it->symbol, it->follower_venue,
+                                       it->source_venue_name, it->direction,
+                                       (fa - fb) / ((fb + fa) * 0.5) * 10000.0,
+                                       it->spread_at_entry_bps, 0.0, 0.0);
+
+            auto dec = filters_.check_directional_entry(ein, tox);
+            if (!dec.ok) {
+                std::cerr << "[DIR-ENTRY-ABORT] " << it->symbol
+                          << " reason=" << dec.reject_reason << "\n";
+                if (dec.reject_reason.rfind("TOXIC", 0) == 0) stats_.dir_skipped_toxic++;
+                else if (dec.reject_reason == "TOP_LIQ_TOO_LOW"
+                         || dec.reject_reason == "SIZE_TOO_SMALL") stats_.dir_aborted_thin++;
+                it = dir_positions_.erase(it);
+                continue;
+            }
+
+            // Запоминаем submit-time значения (для 1:1 как в paper)
+            it->order_size_usd      = dec.computed_size_usd;
+            it->expected_entry_px   = dec.bbo_hit_px;
+            it->follower_bid_entry  = fb;
+            it->follower_ask_entry  = fa;
+            const double m_submit   = (fb + fa) / 2.0;
+            it->entry_follower_spread_bps =
+                    m_submit > 0 ? (fa - fb) / m_submit * 10000.0 : 0.0;
+
+            // Submit entry
+            it->entry_cid = make_cid("dir_entry", it->id);
+            it->state     = PosState::ENTRY_SUBMITTED;
+
+            arb::OrderRequest req;
+            req.symbol                  = it->symbol;
+            req.venue                   = it->follower_venue;
+            req.side                    = (it->direction > 0) ? arb::Side::BUY : arb::Side::SELL;
+            req.type                    = arb::OrderType::MARKET;
+            req.tif                     = arb::TimeInForce::IOC;
+            req.qty                     = dec.computed_size_usd / dec.bbo_hit_px;
+            req.client_order_id         = it->entry_cid;
+            req.strategy_tag            = "DIR_ENTRY";
+            req.ref_id                  = it->id;
+            req.sim_bbo_px              = dec.bbo_hit_px;
+            req.sim_top_liq_usd         = dec.top_liq_usd;
+            req.sim_base_slippage_bps   = cfg_.dir_entry_slippage_base_bps;
+            req.sim_max_fill_multiplier = cfg_.paper.dir_max_fill_multiplier;
+            req.sim_reject_prob         = cfg_.paper.dir_reject_prob;
+            req.sim_latency_penalty_bps = 0.0;
+
+            router_->submit(req);
+            ++it;
+            continue;
+        }
+
+        // ═══════════════════════════════════════════════════════════
+        // ENTRY_SUBMITTED: ждём callback (или timeout)
+        // ═══════════════════════════════════════════════════════════
+        if (it->state == PosState::ENTRY_SUBMITTED) {
+            if (now - it->entry_ms > 5000) {
+                std::cerr << "[DIR-ENTRY-TIMEOUT] " << it->symbol << "\n";
+                stats_.dir_rejected++;
+                it = dir_positions_.erase(it);
+                continue;
+            }
+            ++it;
+            continue;
+        }
+
+        // ═══════════════════════════════════════════════════════════
+        // ENTERED: считаем markouts, проверяем exit, submit exit
+        // ═══════════════════════════════════════════════════════════
+        if (it->state == PosState::ENTERED) {
+            auto exit_bbo_ref = sharded_engine_->get_venue_bbo_full(
+                    it->symbol, it->follower_venue.c_str());
+            if (exit_bbo_ref.bid <= 0.0 || exit_bbo_ref.ask <= 0.0) {
+                ++it; continue;
+            }
+            auto [ob, oa] = sharded_engine_->get_venue_bbo(
+                    it->symbol, it->source_venue_name.c_str());
+
+            const double fb = exit_bbo_ref.bid;
+            const double fa = exit_bbo_ref.ask;
+            const double current_follower_mid = (fb + fa) / 2.0;
+            const double oracle_mid_now = (ob + oa) / 2.0;
+            const double exit_px_cur = (it->direction > 0) ? fb : fa;
+
+            const double safe_entry_px = it->entry_px > 0.0 ? it->entry_px : 1.0;
+            const double safe_exit_px  = exit_px_cur > 0.0 ? exit_px_cur : 1.0;
+            const double safe_oracle   = oracle_mid_now > 0.0 ? oracle_mid_now : 1.0;
 
             const double raw_pnl_bps = (it->direction > 0)
-                                       ? (exit_px - actual_entry_px) / safe_entry_px * 10000.0
-                                       : (actual_entry_px - exit_px) / safe_entry_px * 10000.0;
+                                       ? (exit_px_cur - safe_entry_px) / safe_entry_px * 10000.0
+                                       : (safe_entry_px - exit_px_cur) / safe_entry_px * 10000.0;
 
-            const double dynamic_stop_bps = std::max(it->entry_follower_spread_bps + cfg_.dir_fee_bps + 7.0, 15.0);
             const uint64_t time_in_trade_ms = now - it->entry_ms;
-            const double current_exec_bps = raw_pnl_bps;
-            if (current_exec_bps > it->max_exec_bps) {
-                it->max_exec_bps = current_exec_bps;
-            }
 
-            // ═══ MULTI-HORIZON MARKOUT TRACKING ═══
+            // ═══ Markout tracking (как в paper) ═══
             if (it->markouts.t_100ms == 0 && time_in_trade_ms >= 100) {
                 it->markouts.mid_100ms = current_follower_mid;
-                it->markouts.t_100ms = now;
+                it->markouts.t_100ms   = now;
             }
             if (it->markouts.t_500ms == 0 && time_in_trade_ms >= 500) {
                 it->markouts.mid_500ms = current_follower_mid;
-                it->markouts.t_500ms = now;
+                it->markouts.t_500ms   = now;
             }
             if (it->markouts.t_1000ms == 0 && time_in_trade_ms >= 1000) {
                 it->markouts.mid_1000ms = current_follower_mid;
-                it->markouts.t_1000ms = now;
-            }
-            // ═══════════════════════════════════════
-
-            bool do_exit = false;
-            std::string reason;
-            auto exit_bbo_ref = sharded_engine_->get_venue_bbo_full(
-                    it->symbol, it->follower_venue.c_str());
-// FIX: TP триггерился по current_exec_bps (BBO без slippage), а выход
-// потом моделировался с model_taker_execution (slippage 2-5 bps).
-// TP мог закрыться в убыток (raw 11 - slippage 4 - fee 12 = -5).
-// Теперь требуем, чтобы current_exec_bps покрывал fee + ожидаемый exit slip.
-
-// Грубая оценка slippage на выходе (та же sqrt-модель, что в model_taker_execution)
-            const double exit_bbo_sz_bid = exit_bbo_ref.bid_size * exit_bbo_ref.bid;
-            const double exit_bbo_sz_ask = exit_bbo_ref.ask_size * exit_bbo_ref.ask;
-            const double exit_top_liq_est = std::min(exit_bbo_sz_bid, exit_bbo_sz_ask);
-            const double exit_size_est = it->order_size_usd * it->fill_ratio;
-            const double size_ratio_exit = exit_size_est / std::max(exit_top_liq_est, 1.0);
-            const double expected_exit_slip_bps =
-                    std::min(15.0, cfg_.dir_exit_slippage_base_bps * std::sqrt(std::max(size_ratio_exit, 0.01)));
-
-            const double tp_min_exec_bps =
-                    cfg_.dir_fee_bps + expected_exit_slip_bps + 2.0;   // +2 bps buffer
-
-            if (cfg_.dir_tp_enabled &&
-                it->max_exec_bps >= cfg_.dir_tp_markout_bps &&
-                (it->max_exec_bps - current_exec_bps) >= cfg_.dir_trail_gap_bps &&
-                current_exec_bps > tp_min_exec_bps) {     // ← было > dir_fee_bps
-                do_exit = true;
-                reason = "TRAIL_TP";
-            }
-            // ═══ существующие условия (используем else if) ═══
-            else if (!do_exit) {
-                const double current_leader_move_bps = (it->direction > 0)
-                                                       ? (safe_binance_mid - safe_entry_mid) / safe_entry_mid * 10000.0
-                                                       : (safe_entry_mid - safe_binance_mid) / safe_entry_mid * 10000.0;
-
-//                if (current_leader_move_bps < -25.0) {
-//                    do_exit = true;
-//                    reason = "TOXIC_REVERT";
-//                }
-//                else if (std::abs(current_leader_move_bps) < std::abs(it->move_bps) * 0.5) {
-//                    do_exit = true;
-//                    reason = "LEADER_REVERTED";
-//                }
-
-                const double follower_mid_entry = (it->follower_bid_entry + it->follower_ask_entry) / 2.0;
-                const double follower_mid_now = (fb + fa) / 2.0;
-                const double entry_spread_bps_now = (fa - fb) / ((fb + fa) / 2.0) * 10000.0;
-                auto tox = detect_toxicity(
-                        it->symbol, it->follower_venue, it->source_venue_name,
-                        it->direction,
-                        entry_spread_bps_now,                 // current spread (follower)
-                        it->entry_follower_spread_bps,    // spread at entry
-                        follower_mid_now,
-                        follower_mid_entry);
-
-                const int tox_count = tox.count();
-
-                // Агрессивный выход: 3+ adverse → выходим даже в плюсе (momentum развернулся)
-                if (tox_count >= cfg_.dir_toxic_exit_aggressive) {
-                    do_exit = true;
-                    reason = "TOXIC_EXIT_AGGR";
-                }
-                    // Обычный выход: 2+ adverse + мы в минусе → выходим (защита от SL)
-                else if (tox_count >= cfg_.dir_toxic_exit_count &&
-                         raw_pnl_bps <= cfg_.dir_toxic_exit_max_pnl_bps) {
-                    do_exit = true;
-                    reason = "TOXIC_EXIT";
-                }
-
-                if (!do_exit && raw_pnl_bps <= -dynamic_stop_bps) {
-                    do_exit = true;
-                    reason = "STOP_LOSS";
-                }
-                else if (current_lag_bps <= cfg_.dir_convergence_threshold_bps && time_in_trade_ms >= 200) {
-                    const double leader_still_moved_bps = (it->direction > 0)
-                                                          ? (safe_binance_mid - safe_entry_mid) / safe_entry_mid * 10000.0
-                                                          : (safe_entry_mid - safe_binance_mid) / safe_entry_mid * 10000.0;
-                    if (leader_still_moved_bps > 0) {
-                        do_exit = true;
-                        reason = "CONVERGENCE";
-                    }
-                }
-//                else if (time_in_trade_ms >= cfg_.dir_exit_timeout_ms) {
-//                    do_exit = true;
-//                    reason = "TIMEOUT";
-//                }
+                it->markouts.t_1000ms   = now;
             }
 
-            if (do_exit) {
-                // Моделируем реальный taker-выход (свежий BBO, с slippage)
-                thread_local std::mt19937 exit_rng{std::random_device{}()};
+            if (raw_pnl_bps > it->max_exec_bps) it->max_exec_bps = raw_pnl_bps;
 
-                const double exit_bbo_px  = (it->direction > 0) ? exit_bbo_ref.bid : exit_bbo_ref.ask;
-                const double exit_top_liq = std::min(exit_bbo_ref.bid * exit_bbo_ref.bid_size,
-                                                     exit_bbo_ref.ask * exit_bbo_ref.ask_size);
+            // ═══ ExitInput + фильтр ═══
+            arb::ExitInput xin;
+            xin.direction                 = it->direction;
+            xin.entry_px                  = it->entry_px;
+            xin.oracle_mid_entry          = it->oracle_mid_entry;
+            xin.entry_follower_spread_bps = it->entry_follower_spread_bps;
+            xin.order_size_usd            = it->order_size_usd;
+            xin.fill_ratio                = it->fill_ratio;
+            xin.max_exec_bps              = it->max_exec_bps;
+            xin.entry_ms                  = it->entry_ms;
+            xin.follower_bbo              = {fb, fa, exit_bbo_ref.bid_size, exit_bbo_ref.ask_size, exit_bbo_ref.ts_ms};
+            xin.leader_bbo                = {ob, oa, 0.0, 0.0, 0};
+            xin.now_ms                    = now;
+
+            const double entry_spread_now = (fa - fb) / ((fb + fa) * 0.5) * 10000.0;
+            const double follower_mid_entry = (it->follower_bid_entry + it->follower_ask_entry) * 0.5;
+            auto tox_exit = detect_toxicity(
+                    it->symbol, it->follower_venue, it->source_venue_name,
+                    it->direction, entry_spread_now,
+                    it->entry_follower_spread_bps,
+                    current_follower_mid, follower_mid_entry);
+
+            auto xdec = filters_.check_directional_exit(xin, tox_exit);
+            if (xdec.do_exit) {
+                it->exit_reason      = xdec.reason;
+                it->expected_exit_px = exit_px_cur;
+                it->exit_submit_ms   = now;
+                it->exit_cid         = make_cid("dir_exit", it->id);
+                it->state            = PosState::EXIT_SUBMITTED;
+
+                const double exit_top_liq = std::min(
+                        exit_bbo_ref.bid * exit_bbo_ref.bid_size,
+                        exit_bbo_ref.ask * exit_bbo_ref.ask_size);
                 const double exit_size_usd = it->order_size_usd * it->fill_ratio;
-
-                // Выход противоположен входу: long → бьём bid, short → бьём ask
-                auto exit_fill = model_taker_execution(
-                        exit_bbo_px, exit_top_liq, exit_size_usd,
-                        -it->direction,
-                        cfg_.dir_exit_slippage_base_bps,
-                        cfg_.dir_max_fill_multiplier,
-                        cfg_.dir_reject_prob,
-                        exit_rng);
-
                 const double exit_latency_penalty_bps =
-                        static_cast<double>(cfg_.dir_exit_latency_ms) / 1000.0 * 2.5;  // ~0.45 bps за 180ms
+                        static_cast<double>(cfg_.paper.dir_exit_latency_ms) / 1000.0 * 2.5;
 
-                if (!exit_fill.rejected) {
-                    if (it->direction > 0) {
-                        // long exit → продаём → бьём bid → цена хуже
-                        exit_fill.fill_px *= (1.0 - exit_latency_penalty_bps / 10000.0);
-                    } else {
-                        // short exit → покупаем → бьём ask → цена хуже
-                        exit_fill.fill_px *= (1.0 + exit_latency_penalty_bps / 10000.0);
-                    }
-                    exit_fill.slippage_bps += exit_latency_penalty_bps;
-                }
+                arb::OrderRequest req;
+                req.symbol                  = it->symbol;
+                req.venue                   = it->follower_venue;
+                req.side                    = (it->direction > 0) ? arb::Side::SELL : arb::Side::BUY;
+                req.type                    = arb::OrderType::MARKET;
+                req.tif                     = arb::TimeInForce::IOC;
+                req.qty                     = exit_size_usd / exit_px_cur;
+                req.client_order_id         = it->exit_cid;
+                req.strategy_tag            = "DIR_EXIT";
+                req.ref_id                  = it->id;
+                req.sim_bbo_px              = exit_px_cur;
+                req.sim_top_liq_usd         = exit_top_liq;
+                req.sim_base_slippage_bps   = cfg_.dir_exit_slippage_base_bps;
+                req.sim_max_fill_multiplier = cfg_.paper.dir_max_fill_multiplier;
+                req.sim_reject_prob         = cfg_.paper.dir_reject_prob;
+                req.sim_latency_penalty_bps = exit_latency_penalty_bps;
 
-                // Reject на выходе = forced fill с worst-case slippage
-                // (сидеть в позиции из-за реджекта биржи нельзя — это ещё хуже)
-                if (exit_fill.rejected) {
-                    exit_fill.slippage_bps = 20.0;
-                    exit_fill.fill_ratio   = 1.0;
-                    exit_fill.fill_px = (it->direction > 0)
-                                        ? exit_bbo_px * (1.0 - 20.0 / 10000.0)
-                                        : exit_bbo_px * (1.0 + 20.0 / 10000.0);
-                }
+                router_->submit(req);
+            }
+            ++it;
+            continue;
+        }
 
-                it->exit_slippage_bps = exit_fill.slippage_bps;
-                exit_info.push_back({*it, {exit_fill.fill_px, reason}});
+        // ═══════════════════════════════════════════════════════════
+        // EXIT_SUBMITTED: ждём callback (или timeout)
+        // ═══════════════════════════════════════════════════════════
+        if (it->state == PosState::EXIT_SUBMITTED) {
+            if (now - it->exit_submit_ms > 5000) {
+                std::cerr << "[DIR-EXIT-TIMEOUT] " << it->symbol
+                          << " — forcing close via callback path\n";
+                // Симулируем принудительный fill по expected_exit_px с 20 bps штрафом
+                const double exit_px = (it->direction > 0)
+                                       ? it->expected_exit_px * (1.0 - 20.0 / 10000.0)
+                                       : it->expected_exit_px * (1.0 + 20.0 / 10000.0);
+                it->exit_slippage_bps = 20.0;
+                DirectionalPosition closed = *it;
+                std::string reason = it->exit_reason;
                 it = dir_positions_.erase(it);
-            } else {
-                ++it;
+                // process_exit_close берёт свой lock для stats — мы под mtx_!
+                // поэтому обрабатываем после выхода из lock (см. deferred)
+                // НО: сейчас мы под mtx_, значит нужно отложить.
+                // Простейший вариант — process_exit_close ОТПРАВЛЯЕТСЯ в ioc post:
+                // форс-закрытие на следующей итерации.
+                boost::asio::post(ioc_, [this, closed, exit_px, reason]() {
+                    process_exit_close(closed, exit_px, reason);
+                });
+                continue;
             }
-        }
-    }
-
-    // Обработка выходов (вне лока)
-    for (const auto& [pos, p] : exit_info) {
-        const double exit_px = p.first;
-        const std::string& reason = p.second;
-
-        // ИСПРАВЛЕНИЕ: time_in_trade_ms теперь вычисляется здесь, в правильной области видимости
-        const uint64_t time_in_trade_ms = now - pos.entry_ms;
-
-        const double safe_pos_entry = (pos.entry_px > 0.0) ? pos.entry_px : 1.0;
-        const double raw_pnl_bps = (pos.direction > 0)
-                                   ? (exit_px - safe_pos_entry) / safe_pos_entry * 10000.0
-                                   : (safe_pos_entry - exit_px) / safe_pos_entry * 10000.0;
-        const double realized_pnl = raw_pnl_bps - cfg_.dir_fee_bps;
-        const double realized_pnl_usd = realized_pnl / 10000.0 * pos.filled_usd;
-        double mk_1000_bps = 0.0;
-        if (pos.markouts.t_1000ms > 0 && pos.markouts.mid_1000ms > 0) {
-            mk_1000_bps = (pos.direction > 0)
-                          ? (pos.markouts.mid_1000ms - safe_pos_entry) / safe_pos_entry * 10000.0
-                          : (safe_pos_entry - pos.markouts.mid_1000ms) / safe_pos_entry * 10000.0;
+            ++it;
+            continue;
         }
 
-        // ═══ UPDATE TOXIC TRACKER & BLACKLIST ═══
-// ═══ UPDATE TOXIC TRACKER & BLACKLIST ═══
-        if (time_in_trade_ms <= 500) {
-            toxic_tracker_.add_markout(realized_pnl);
-        }
-
-// Per-symbol stats + auto-blacklist
-        {
-            std::lock_guard lk(mtx_);
-            auto& st = symbol_stats_[pos.symbol];
-            if (now - st.last_reset_ms > 24 * 3600 * 1000) {
-                st = SymbolStats{};  // reset
-                st.last_reset_ms = now;
-            }
-            st.n_trades++;
-            st.net_pnl += realized_pnl;
-            if (realized_pnl > 0) st.n_wins++;
-
-            if (st.n_trades >= (int)cfg_.dir_auto_blacklist_n &&
-                st.net_pnl < cfg_.dir_auto_blacklist_net_bps) {
-                symbol_blacklist_until_[pos.symbol] = now + 3600000;
-                std::cerr << "[DIR-AUTO-BLACKLIST] " << pos.symbol
-                          << " n=" << st.n_trades
-                          << " net=" << st.net_pnl << "bps → 1h\n";
-                st.n_trades = 0; st.net_pnl = 0.0; st.n_wins = 0;
-            }
-            recent_pnls_.emplace_back(now, realized_pnl);
-        }
-
-        // ═══ NEW: short cooldown after ANY meaningful loss ═══
-        if (realized_pnl < -8.0) {
-            const uint64_t cooldown_ms = 300'000;  // 5 минут
-            auto it_bl = symbol_blacklist_until_.find(pos.symbol);
-            uint64_t existing_until = (it_bl != symbol_blacklist_until_.end()) ? it_bl->second : 0;
-            symbol_blacklist_until_[pos.symbol] = std::max(existing_until, now + cooldown_ms);
-            std::cerr << "[DIR-SYMBOL-COOLDOWN] " << pos.symbol
-                      << " blocked 5min (pnl=" << realized_pnl << ")\n";
-        }
-        // ═══════════════════════════════════════
-
-        double mk_100_bps = 0.0;
-        if (pos.markouts.t_100ms > 0 && pos.markouts.mid_100ms > 0) {
-            mk_100_bps = (pos.direction > 0)
-                         ? (pos.markouts.mid_100ms - safe_pos_entry) / safe_pos_entry * 10000.0
-                         : (safe_pos_entry - pos.markouts.mid_100ms) / safe_pos_entry * 10000.0;
-        }
-
-        double mk_500_bps = 0.0;
-        if (pos.markouts.t_500ms > 0 && pos.markouts.mid_500ms > 0) {
-            mk_500_bps = (pos.direction > 0)
-                         ? (pos.markouts.mid_500ms - safe_pos_entry) / safe_pos_entry * 10000.0
-                         : (safe_pos_entry - pos.markouts.mid_500ms) / safe_pos_entry * 10000.0;
-        }
-
-        {
-            DirectionalRecord record;
-            record.pos = pos;
-            record.exit_px = exit_px;
-            record.reason = reason;
-            record.follower_bid_entry = pos.follower_bid_entry;
-            record.follower_ask_entry = pos.follower_ask_entry;
-            record.exit_ms = now;
-            record.realized_pnl = realized_pnl;
-            record.fee_bps = cfg_.dir_fee_bps;
-            record.markout_100ms_mid = mk_100_bps;
-            record.markout_500ms_mid = mk_500_bps;
-            record.order_size_usd = pos.order_size_usd;
-            async_persist_directional(std::move(record));
-        }
-
-        {
-            std::lock_guard lk(mtx_);
-            stats_.dir_closed++;
-            stats_.dir_sum_pnl_bps += realized_pnl;
-            stats_.dir_sum_pnl_usd += realized_pnl_usd;
-            if (realized_pnl > 0) stats_.dir_profitable++;
-
-            if (reason == "CONVERGENCE") stats_.dir_conv_exits++;
-            else if (reason == "STOP_LOSS" || reason == "TOXIC_REVERT" || reason == "LEADER_REVERTED") stats_.dir_sl_exits++;
-            else stats_.dir_timeout_exits++;
-        }
-
-        std::cout << "[DIR-CLOSE] " << pos.symbol << " dir=" << pos.direction
-                  << " reason=" << reason << " pnl=" << std::setprecision(2) << realized_pnl << "bps"
-                  << " entry_slip=" << pos.entry_slippage_bps << "bps"
-                  << " exit_slip=" << pos.exit_slippage_bps << "bps"
-                  << " fill_ratio=" << pos.fill_ratio
-                  << " dur=" << time_in_trade_ms << "ms\n";
+        ++it;
     }
 }
 
@@ -1587,7 +1299,7 @@ void ArbPaperExecutor::db_writer_loop() {
         // Пишем в БД (это может занять 10-100 мс, но не блокирует основной поток!)
         if (has_paper) {
             persist(paper_rec.symbol, paper_rec.direction, paper_rec.detected_ms, paper_rec.exec_at_ms,
-                    cfg_.execution_latency_ms,
+                    cfg_.paper.execution_latency_ms,
                     paper_rec.spread_at_detect, paper_rec.spread_at_exec,
                     paper_rec.realized_pnl, paper_rec.filled,
                     paper_rec.available_liquidity_usd,
@@ -1634,7 +1346,7 @@ void ArbPaperExecutor::db_writer_loop() {
 
         if (has_paper) {
             persist(paper_rec.symbol, paper_rec.direction, paper_rec.detected_ms, paper_rec.exec_at_ms,
-                    cfg_.execution_latency_ms,
+                    cfg_.paper.execution_latency_ms,
                     paper_rec.spread_at_detect, paper_rec.spread_at_exec,
                     paper_rec.realized_pnl, paper_rec.filled,
                     paper_rec.available_liquidity_usd,
@@ -1659,6 +1371,11 @@ void ArbPaperExecutor::db_writer_loop() {
 
 void ArbPaperExecutor::set_sharded_engine(std::shared_ptr<ShardedSignalEngine> engine) {
     sharded_engine_ = engine;
+    if (engine) {
+        tox_detector_ = std::make_unique<arb::ToxicityDetector>(cfg_, *engine);
+    } else {
+        tox_detector_.reset();
+    }
 }
 
 void ArbPaperExecutor::schedule_autoblock() {
@@ -1692,7 +1409,98 @@ void ArbPaperExecutor::ensure_connection_locked() {
     }
 }
 
-auto ArbPaperExecutor::detect_toxicity(
+//auto ArbPaperExecutor::detect_toxicity(
+//        const std::string& symbol,
+//        const std::string& follower,
+//        const std::string& leader,
+//        int direction,
+//        double current_spread,
+//        double initial_spread,
+//        double follower_mid_now,
+//        double follower_mid_entry) const -> ArbPaperExecutor::ToxicSignals {
+//    ToxicSignals toxic_signals;
+//    if (!sharded_engine_) {
+//        return toxic_signals;
+//    }
+//
+//    // 1. Follower book OFI (existing)
+//    {
+//        double ofi = sharded_engine_->get_follower_ofi(symbol, follower.c_str());
+//        if (direction > 0 && ofi < -cfg_.dir_toxic_ofi_threshold) {
+//            toxic_signals.follower_ofi_adverse = true;
+//        }
+//
+//        if (direction < 0 && ofi >  cfg_.dir_toxic_ofi_threshold) {
+//            toxic_signals.follower_ofi_adverse = true;
+//        }
+//    }
+//
+//    // 2. Follower depth decay (existing)
+//    {
+//        auto fof = sharded_engine_->get_toxic_features(symbol, follower.c_str());
+//        if (direction > 0 && fof.bid_depth_decay_per_sec > cfg_.dir_toxic_depth_decay_usd) {
+//            toxic_signals.follower_depth_adverse = true;
+//        }
+//
+//        if (direction < 0 && fof.ask_depth_decay_per_sec > cfg_.dir_toxic_depth_decay_usd) {
+//            toxic_signals.follower_depth_adverse = true;
+//        }
+//    }
+//
+//    // 3. Leader multi-horizon OFI (existing)
+//    {
+//        auto lof = sharded_engine_->get_toxic_features(symbol, leader.c_str());
+//        int align = lof.mh_ofi.alignment();
+//        double mag = lof.mh_ofi.magnitude();
+//        if (mag >= cfg_.dir_toxic_leader_ofi_mag) {
+//            if (direction > 0 && align == -1) {
+//                toxic_signals.leader_ofi_adverse = true;
+//            }
+//
+//            if (direction < 0 && align == +1) {
+//                toxic_signals.leader_ofi_adverse = true;
+//            }
+//        }
+//    }
+//
+//    // 4. Spread expanded (existing)
+//    if (current_spread > initial_spread * 1.5) {
+//        toxic_signals.spread_expanded = true;
+//    }
+//
+//    // 5. NEW: Follower trade flow imbalance (volume-based)
+//    {
+//        double flow_imbalance = sharded_engine_->get_trade_flow_imbalance(symbol, follower.c_str());
+//        if (direction > 0 && flow_imbalance < -cfg_.dir_toxic_flow_imbalance) {
+//            toxic_signals.follower_flow_adverse = true;
+//        }
+//
+//        if (direction < 0 && flow_imbalance >  cfg_.dir_toxic_flow_imbalance) {
+//            toxic_signals.follower_flow_adverse = true;
+//        }
+//    }
+//
+//    // 6. NEW: Cross-venue divergence
+//    // follower mid движется против нас относительно entry.
+//    // Для LONG: follower_mid должен расти. Если падает → adverse.
+//    // Для SHORT: follower_mid должен падать. Если растёт → adverse.
+//    if (follower_mid_entry > 0.0 && follower_mid_now > 0.0) {
+//        double follower_move_bps = (direction > 0)
+//                                   ? (follower_mid_now - follower_mid_entry) / follower_mid_entry * 10000.0
+//                                   : (follower_mid_entry - follower_mid_now) / follower_mid_entry * 10000.0;
+//        if (follower_move_bps < -cfg_.dir_toxic_divergence_bps) {
+//            toxic_signals.cross_venue_divergence = true;
+//        }
+//    }
+//
+//    return toxic_signals;
+//}
+
+// ═══════════════════════════════════════════════════════════════
+// Maker-first MM
+// ═══════════════════════════════════════════════════════════════
+
+arb::ToxicSignals ArbPaperExecutor::detect_toxicity(
         const std::string& symbol,
         const std::string& follower,
         const std::string& leader,
@@ -1700,88 +1508,12 @@ auto ArbPaperExecutor::detect_toxicity(
         double current_spread,
         double initial_spread,
         double follower_mid_now,
-        double follower_mid_entry) const -> ArbPaperExecutor::ToxicSignals {
-    ToxicSignals toxic_signals;
-    if (!sharded_engine_) {
-        return toxic_signals;
-    }
-
-    // 1. Follower book OFI (existing)
-    {
-        double ofi = sharded_engine_->get_follower_ofi(symbol, follower.c_str());
-        if (direction > 0 && ofi < -cfg_.dir_toxic_ofi_threshold) {
-            toxic_signals.follower_ofi_adverse = true;
-        }
-
-        if (direction < 0 && ofi >  cfg_.dir_toxic_ofi_threshold) {
-            toxic_signals.follower_ofi_adverse = true;
-        }
-    }
-
-    // 2. Follower depth decay (existing)
-    {
-        auto fof = sharded_engine_->get_toxic_features(symbol, follower.c_str());
-        if (direction > 0 && fof.bid_depth_decay_per_sec > cfg_.dir_toxic_depth_decay_usd) {
-            toxic_signals.follower_depth_adverse = true;
-        }
-
-        if (direction < 0 && fof.ask_depth_decay_per_sec > cfg_.dir_toxic_depth_decay_usd) {
-            toxic_signals.follower_depth_adverse = true;
-        }
-    }
-
-    // 3. Leader multi-horizon OFI (existing)
-    {
-        auto lof = sharded_engine_->get_toxic_features(symbol, leader.c_str());
-        int align = lof.mh_ofi.alignment();
-        double mag = lof.mh_ofi.magnitude();
-        if (mag >= cfg_.dir_toxic_leader_ofi_mag) {
-            if (direction > 0 && align == -1) {
-                toxic_signals.leader_ofi_adverse = true;
-            }
-
-            if (direction < 0 && align == +1) {
-                toxic_signals.leader_ofi_adverse = true;
-            }
-        }
-    }
-
-    // 4. Spread expanded (existing)
-    if (current_spread > initial_spread * 1.5) {
-        toxic_signals.spread_expanded = true;
-    }
-
-    // 5. NEW: Follower trade flow imbalance (volume-based)
-    {
-        double flow_imbalance = sharded_engine_->get_trade_flow_imbalance(symbol, follower.c_str());
-        if (direction > 0 && flow_imbalance < -cfg_.dir_toxic_flow_imbalance) {
-            toxic_signals.follower_flow_adverse = true;
-        }
-
-        if (direction < 0 && flow_imbalance >  cfg_.dir_toxic_flow_imbalance) {
-            toxic_signals.follower_flow_adverse = true;
-        }
-    }
-
-    // 6. NEW: Cross-venue divergence
-    // follower mid движется против нас относительно entry.
-    // Для LONG: follower_mid должен расти. Если падает → adverse.
-    // Для SHORT: follower_mid должен падать. Если растёт → adverse.
-    if (follower_mid_entry > 0.0 && follower_mid_now > 0.0) {
-        double follower_move_bps = (direction > 0)
-                                   ? (follower_mid_now - follower_mid_entry) / follower_mid_entry * 10000.0
-                                   : (follower_mid_entry - follower_mid_now) / follower_mid_entry * 10000.0;
-        if (follower_move_bps < -cfg_.dir_toxic_divergence_bps) {
-            toxic_signals.cross_venue_divergence = true;
-        }
-    }
-
-    return toxic_signals;
+        double follower_mid_entry) const {
+    if (!tox_detector_) return {};
+    return tox_detector_->detect(symbol, follower, leader, direction,
+                                 current_spread, initial_spread,
+                                 follower_mid_now, follower_mid_entry);
 }
-
-// ═══════════════════════════════════════════════════════════════
-// Maker-first MM
-// ═══════════════════════════════════════════════════════════════
 
 void ArbPaperExecutor::mm_start() {
     static std::atomic<bool> mm_started{false};
@@ -1802,8 +1534,6 @@ void ArbPaperExecutor::mm_start() {
     std::cout << "[MM] started | follower=" << cfg_.mm_follower_venue
               << " edge=" << cfg_.mm_edge_bps << "bps"
               << " lag=" << cfg_.mm_oracle_lag_bps << "bps"
-              << " fill_prob_base=" << cfg_.mm_fill_prob_base
-              << " adverse_prob=" << cfg_.mm_adverse_prob
               << " symbols=" << cfg_.mm_symbols.size() << std::endl;
     mm_schedule_tick();
 }
@@ -1924,7 +1654,7 @@ void ArbPaperExecutor::mm_process_symbol(const std::string& symbol) {
     // ═══ SAFETY 6: reject probability (exchange rejects taker side) ═══
     thread_local std::mt19937 rng{std::random_device{}()};
     std::uniform_real_distribution<double> coin(0.0, 1.0);
-    if (coin(rng) < cfg_.mm_reject_prob) return;
+    if (coin(rng) < cfg_.paper.mm_reject_prob) return;
 
     // ═══ SAFETY 7: sanity check vs oracle ═══
     // Fill на 150+ bps от oracle — подозрительно (stale, decimal error).
@@ -1943,7 +1673,7 @@ void ArbPaperExecutor::mm_process_symbol(const std::string& symbol) {
     // Другие MM котируют ближе к oracle → мы в хвосте очереди.
     // При 20 bps дислокации — 20% fill. При 100 bps — 60%.
     const double fill_prob = std::min(1.0,
-                                      cfg_.mm_fill_prob_base + (diff_vs_oracle_bps - cfg_.mm_edge_bps) / cfg_.mm_fill_prob_div);
+                                      cfg_.paper.mm_fill_prob_base + (diff_vs_oracle_bps - cfg_.mm_edge_bps) / cfg_.paper.mm_fill_prob_div);
     if (coin(rng) > fill_prob) return;
 
     // ═══ Fill! ═══
@@ -1964,9 +1694,9 @@ void ArbPaperExecutor::mm_process_symbol(const std::string& symbol) {
     // ═══ REALISM 3: adverse_selection ═══
     // Агрессор на bybit не всегда хеджируется на binance (может на okx/другом).
     // 30% fills будут adverse — binance движется против нас.
-    if (coin(rng) < cfg_.mm_adverse_prob) {
+    if (coin(rng) < cfg_.paper.mm_adverse_prob) {
         pos.hedge_px_override = true;
-        pos.adverse_shift_bps = cfg_.mm_adverse_move_bps;
+        pos.adverse_shift_bps = cfg_.paper.mm_adverse_move_bps;
     }
 
     pos.hedger_venue = mm_select_hedger(symbol, follower, pos.direction);
@@ -2037,12 +1767,12 @@ void ArbPaperExecutor::mm_execute_hedge(MMPosition& pos) {
     const double hedge_bbo_px = (pos.direction > 0) ? hbbo.bid : hbbo.ask;
 
     thread_local std::mt19937 rng{std::random_device{}()};
-    auto hedge_fill = model_taker_execution(
+    auto hedge_fill = arb::model_taker_execution(
             hedge_bbo_px, hedge_top_liq, pos.entry_filled_usd,
             -pos.direction,
             cfg_.dir_exit_slippage_base_bps,
-            cfg_.dir_max_fill_multiplier,
-            cfg_.mm_reject_prob,
+            cfg_.paper.dir_max_fill_multiplier,
+            cfg_.paper.mm_reject_prob,
             rng);
 
     if (hedge_fill.rejected) {
@@ -2151,4 +1881,218 @@ void ArbPaperExecutor::mm_persist(const MMPosition& pos) {
     } catch (const std::exception& e) {
         std::cerr << "[MM-PERSIST-ERR] " << e.what() << "\n";
     }
+}
+
+std::string ArbPaperExecutor::make_cid(const std::string& tag, uint64_t pos_id) const {
+    return tag + "_" + std::to_string(pos_id);
+}
+
+void ArbPaperExecutor::on_order_update(const arb::OrderUpdate& u) {
+    // Callback из router'а. Приходит на ioc_ thread.
+    // Для entry — обрабатываем под lock (быстро).
+    // Для exit — копируем pos, удаляем, обрабатываем ВНЕ lock (process_exit_close
+    //   сам берёт lock для stats, поэтому нельзя быть под mtx_ при вызове).
+
+    DirectionalPosition exited_pos;
+    bool has_exit = false;
+    double exit_px = 0.0;
+    std::string exit_reason;
+
+    {
+        std::lock_guard lk(mtx_);
+
+        auto it = std::find_if(dir_positions_.begin(), dir_positions_.end(),
+                               [&](const DirectionalPosition& p) {
+                                   return p.entry_cid == u.client_order_id
+                                          || p.exit_cid == u.client_order_id;
+                               });
+        if (it == dir_positions_.end()) {
+            // Callback на неизвестный cid (позиция уже удалена по timeout'у)
+            return;
+        }
+
+        // ═══ Entry callback ═══
+        if (it->entry_cid == u.client_order_id
+            && it->state == PosState::ENTRY_SUBMITTED) {
+
+            if (u.status == arb::OrderStatus::REJECTED) {
+                std::cerr << "[DIR-ENTRY-REJECT] " << it->symbol
+                          << " reason=" << u.reject_reason << "\n";
+                stats_.dir_rejected++;
+                dir_positions_.erase(it);
+                return;
+            }
+
+            const double fill_ratio = (u.order_qty > 0.0)
+                                      ? (u.cum_fill_qty / u.order_qty) : 0.0;
+
+            if (fill_ratio < cfg_.dir_min_fill_ratio) {
+                std::cerr << "[DIR-ENTRY-ABORT] " << it->symbol
+                          << " partial fill too low: " << fill_ratio << "\n";
+                stats_.dir_rejected++;
+                dir_positions_.erase(it);
+                return;
+            }
+
+            // Принимаем entry
+            it->entry_px = u.avg_fill_px;
+            const double exp_px = it->expected_entry_px > 0.0 ? it->expected_entry_px : 1.0;
+            double slip_bps;
+            if (it->direction > 0) {
+                slip_bps = (u.avg_fill_px - exp_px) / exp_px * 10000.0;
+            } else {
+                slip_bps = (exp_px - u.avg_fill_px) / exp_px * 10000.0;
+            }
+            it->entry_slippage_bps = slip_bps;
+            it->fill_ratio         = fill_ratio;
+            it->filled_usd         = it->order_size_usd * fill_ratio;
+            it->entered            = true;
+            it->state              = PosState::ENTERED;
+
+            std::cout << "[DIR-ENTRY] " << it->symbol
+                      << " dir=" << it->direction
+                      << " fill_px=" << it->entry_px
+                      << " slip=" << it->entry_slippage_bps << "bps"
+                      << " fill_ratio=" << it->fill_ratio << "\n";
+            return;
+        }
+
+        // ═══ Exit callback ═══
+        if (it->exit_cid == u.client_order_id
+            && it->state == PosState::EXIT_SUBMITTED) {
+
+            if (u.status == arb::OrderStatus::REJECTED) {
+                // Force fill (как в paper)
+                exit_px = (it->direction > 0)
+                          ? it->expected_exit_px * (1.0 - 20.0 / 10000.0)
+                          : it->expected_exit_px * (1.0 + 20.0 / 10000.0);
+                it->exit_slippage_bps = 20.0;
+            } else {
+                exit_px = u.avg_fill_px;
+                const double exp_px = it->expected_exit_px > 0.0 ? it->expected_exit_px : 1.0;
+                it->exit_slippage_bps = std::abs(exit_px / exp_px - 1.0) * 10000.0;
+            }
+
+            exited_pos  = *it;
+            exit_reason = it->exit_reason;
+            has_exit    = true;
+            dir_positions_.erase(it);
+        }
+    }
+
+    if (has_exit) {
+        process_exit_close(exited_pos, exit_px, exit_reason);
+    }
+}
+
+void ArbPaperExecutor::process_exit_close(
+        const DirectionalPosition& pos,
+        double exit_px,
+        const std::string& reason) {
+
+    const uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+
+    const uint64_t time_in_trade_ms = now - pos.entry_ms;
+
+    const double safe_pos_entry = (pos.entry_px > 0.0) ? pos.entry_px : 1.0;
+    const double raw_pnl_bps = (pos.direction > 0)
+                               ? (exit_px - safe_pos_entry) / safe_pos_entry * 10000.0
+                               : (safe_pos_entry - exit_px) / safe_pos_entry * 10000.0;
+    const double realized_pnl     = raw_pnl_bps - cfg_.dir_fee_bps;
+    const double realized_pnl_usd = realized_pnl / 10000.0 * pos.filled_usd;
+
+    double mk_100_bps = 0.0, mk_500_bps = 0.0, mk_1000_bps = 0.0;
+    if (pos.markouts.t_100ms > 0 && pos.markouts.mid_100ms > 0) {
+        mk_100_bps = (pos.direction > 0)
+                     ? (pos.markouts.mid_100ms - safe_pos_entry) / safe_pos_entry * 10000.0
+                     : (safe_pos_entry - pos.markouts.mid_100ms) / safe_pos_entry * 10000.0;
+    }
+    if (pos.markouts.t_500ms > 0 && pos.markouts.mid_500ms > 0) {
+        mk_500_bps = (pos.direction > 0)
+                     ? (pos.markouts.mid_500ms - safe_pos_entry) / safe_pos_entry * 10000.0
+                     : (safe_pos_entry - pos.markouts.mid_500ms) / safe_pos_entry * 10000.0;
+    }
+    if (pos.markouts.t_1000ms > 0 && pos.markouts.mid_1000ms > 0) {
+        mk_1000_bps = (pos.direction > 0)
+                      ? (pos.markouts.mid_1000ms - safe_pos_entry) / safe_pos_entry * 10000.0
+                      : (safe_pos_entry - pos.markouts.mid_1000ms) / safe_pos_entry * 10000.0;
+    }
+
+    // ═══ Toxic tracker ═══
+    if (time_in_trade_ms <= 500) {
+        toxic_tracker_.add_markout(realized_pnl);
+    }
+
+    // ═══ Symbol stats + auto-blacklist ═══
+    {
+        std::lock_guard lk(mtx_);
+        auto& st = symbol_stats_[pos.symbol];
+        if (now - st.last_reset_ms > 24 * 3600 * 1000) {
+            st = SymbolStats{};
+            st.last_reset_ms = now;
+        }
+        st.n_trades++;
+        st.net_pnl += realized_pnl;
+        if (realized_pnl > 0) st.n_wins++;
+
+        if (st.n_trades >= (int)cfg_.dir_auto_blacklist_n &&
+            st.net_pnl < cfg_.dir_auto_blacklist_net_bps) {
+            symbol_blacklist_until_[pos.symbol] = now + 3600000;
+            std::cerr << "[DIR-AUTO-BLACKLIST] " << pos.symbol
+                      << " n=" << st.n_trades
+                      << " net=" << st.net_pnl << "bps → 1h\n";
+            st.n_trades = 0; st.net_pnl = 0.0; st.n_wins = 0;
+        }
+        recent_pnls_.emplace_back(now, realized_pnl);
+    }
+
+    // ═══ Post-loss cooldown ═══
+    if (realized_pnl < -8.0) {
+        const uint64_t cooldown_ms = 300'000;
+        auto it_bl = symbol_blacklist_until_.find(pos.symbol);
+        uint64_t existing_until = (it_bl != symbol_blacklist_until_.end()) ? it_bl->second : 0;
+        symbol_blacklist_until_[pos.symbol] = std::max(existing_until, now + cooldown_ms);
+        std::cerr << "[DIR-SYMBOL-COOLDOWN] " << pos.symbol
+                  << " blocked 5min (pnl=" << realized_pnl << ")\n";
+    }
+
+    // ═══ Persist ═══
+    {
+        DirectionalRecord record;
+        record.pos                = pos;
+        record.exit_px            = exit_px;
+        record.reason             = reason;
+        record.follower_bid_entry = pos.follower_bid_entry;
+        record.follower_ask_entry = pos.follower_ask_entry;
+        record.exit_ms            = now;
+        record.realized_pnl       = realized_pnl;
+        record.fee_bps            = cfg_.dir_fee_bps;
+        record.markout_100ms_mid  = mk_100_bps;
+        record.markout_500ms_mid  = mk_500_bps;
+        record.order_size_usd     = pos.order_size_usd;
+        async_persist_directional(std::move(record));
+    }
+
+    // ═══ Stats ═══
+    {
+        std::lock_guard lk(mtx_);
+        stats_.dir_closed++;
+        stats_.dir_sum_pnl_bps += realized_pnl;
+        stats_.dir_sum_pnl_usd += realized_pnl_usd;
+        if (realized_pnl > 0) stats_.dir_profitable++;
+
+        if (reason == "CONVERGENCE") stats_.dir_conv_exits++;
+        else if (reason == "STOP_LOSS" || reason == "TOXIC_REVERT"
+                 || reason == "LEADER_REVERTED") stats_.dir_sl_exits++;
+        else stats_.dir_timeout_exits++;
+    }
+
+    std::cout << "[DIR-CLOSE] " << pos.symbol << " dir=" << pos.direction
+              << " reason=" << reason
+              << " pnl=" << std::setprecision(2) << realized_pnl << "bps"
+              << " entry_slip=" << pos.entry_slippage_bps << "bps"
+              << " exit_slip=" << pos.exit_slippage_bps << "bps"
+              << " fill_ratio=" << pos.fill_ratio
+              << " dur=" << time_in_trade_ms << "ms\n";
 }
