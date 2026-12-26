@@ -39,7 +39,8 @@ public:
     void stop();
 
     // thread-safe enqueue
-    void create_order(const nlohmann::json& args);
+    void create_order(const nlohmann::json& args,
+                      const std::string& req_id = "");
     void cancel_order(const nlohmann::json& args);
     void amend_order(const nlohmann::json& args);
 

@@ -45,6 +45,7 @@
 #include <execinfo.h>
 #include <unistd.h>
 #include "shared_state.h"
+#include "live_order_router.h"
 
 namespace net = boost::asio;
 namespace ssl = net::ssl;
@@ -499,7 +500,83 @@ int main(int argc, char** argv) {
     // ═══════════════════════════════════════════════════════════
     arb_paper_exec->set_sharded_engine(sharded_engine);
     std::cout << "[MAIN] SUCCESS: Linked ShardedEngine to ArbPaperExecutor\n";
+    auto live_router = std::make_shared<arb::LiveOrderRouter>(exec_ioc, paper_exec_cfg);
+    live_router->set_on_update([](const arb::OrderUpdate& u) {
+        std::cout << "[LIVE-ORDER] " << u.venue << " " << u.symbol
+                  << " cid=" << u.client_order_id
+                  << " status=" << static_cast<int>(u.status)
+                  << " filled=" << u.cum_fill_qty << "/" << u.order_qty
+                  << " avg=" << u.avg_fill_px;
+        if (!u.reject_reason.empty()) std::cout << " reject=" << u.reject_reason;
+        std::cout << "\n";
+    });
 
+    ssl::context bybit_priv_ssl(ssl::context::tlsv12_client);
+    bybit_priv_ssl.set_default_verify_paths();
+    net::io_context bybit_priv_ioc;
+    auto bybit_priv_work = net::make_work_guard(bybit_priv_ioc);
+
+    auto bybit_priv_ws = std::make_shared<BybitPrivateWSClient>(
+            bybit_priv_ioc, bybit_priv_ssl, BybitKey, BybitSecret,
+            // position callback
+            [](const std::string& sym, const std::string& side,
+               double sz, double avg, double pnl) {
+                std::cout << "[BYBIT-POS] " << sym << " " << side
+                          << " sz=" << sz << " avg=" << avg << " upnl=" << pnl << "\n";
+            },
+            // execution callback
+            [live_router](const std::string& sym, const std::string& oid,
+                          const std::string& link, const std::string& side,
+                          const std::string& exec_id, double px, double qty,
+                          double fee, const std::string& exec_type,
+                          bool is_maker, uint64_t exec_time) {
+                live_router->on_bybit_ws_execution(sym, oid, link, side,
+                                                   exec_id, px, qty, fee,
+                                                   exec_type, is_maker, exec_time);
+            },
+            // order callback
+            [live_router](const std::string& sym, const std::string& oid,
+                          const std::string& link, const std::string& side,
+                          const std::string& status, double qty, double cum, double avg) {
+                live_router->on_bybit_ws_order(sym, oid, link, side, status, qty, cum, avg);
+            },
+            // subscribe callback
+            []() { std::cout << "[BYBIT-PRIV] subscribed order/execution/position\n"; });
+
+    bybit_priv_ws->run("stream.bybit.com");
+    std::thread bybit_priv_thread([&bybit_priv_ioc]() {
+        run_ioc_until_stopped(bybit_priv_ioc, "BYBIT-PRIV");
+    });
+    std::cout << "[MAIN] Bybit private WS started\n";
+    ssl::context bybit_trade_ssl(ssl::context::tlsv12_client);
+    bybit_trade_ssl.set_default_verify_paths();
+    net::io_context bybit_trade_ioc;
+    auto bybit_trade_work = net::make_work_guard(bybit_trade_ioc);
+
+    auto bybit_trade_ws = std::make_shared<BybitTradeWSClient>(
+            bybit_trade_ioc, bybit_trade_ssl, *api,
+            // ack callback
+            [live_router](const BybitTradeWSClient::Ack& a) {
+                live_router->on_bybit_trade_ack(a.req_id, a.ret_code, a.ret_msg,
+                                                a.order_id, a.order_link_id);
+            });
+
+    bybit_trade_ws->run("stream.bybit.com");
+    std::thread bybit_trade_thread([&bybit_trade_ioc]() {
+        run_ioc_until_stopped(bybit_trade_ioc, "BYBIT-TRADE");
+    });
+    std::cout << "[MAIN] Bybit trade WS started\n";
+    live_router->attach_bybit(bybit_priv_ws, bybit_trade_ws, api);
+
+    bool live_mode = (argc > 1 && std::string(argv[1]) == "--live");
+
+    if (live_mode) {
+        bybit_priv_ws->run("stream.bybit.com");
+        bybit_trade_ws->run("stream.bybit.com");
+        // + threads
+        live_router->attach_bybit(bybit_priv_ws, bybit_trade_ws, api);
+        // + live executor (следующий шаг)
+    }
     // ═══════════════════════════════════════════════════════════
     // 5. Настраиваем колбэк (ТЕПЕРЬ sharded_engine_ ТОЧНО НЕ NULL)
     // ═══════════════════════════════════════════════════════════

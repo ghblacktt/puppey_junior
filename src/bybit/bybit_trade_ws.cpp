@@ -77,21 +77,15 @@ void BybitTradeWSClient::send_auth() {
                      beast::bind_front_handler(&BybitTradeWSClient::on_write, shared_from_this()));
 }
 
-void BybitTradeWSClient::create_order(const nlohmann::json& args) {
-    nlohmann::json j = {
-            {"reqId", next_req_id()},
-            {"header", {{"X-BAPI-TIMESTAMP", std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count())}}},
-            {"op", "order.create"},
-            {"args", nlohmann::json::array({args})}
-    };
-    {
-        std::lock_guard<std::mutex> lk(queue_mtx_);
-        out_queue_.push_back(j.dump());
-    }
-    if (!write_in_progress_) {
-        write_in_progress_ = true;
-        do_write();
-    }
+void BybitTradeWSClient::create_order(const nlohmann::json& args,
+                                      const std::string& req_id) {
+    nlohmann::json j = args;
+    j["op"] = "order.create";
+    j["req_id"] = req_id.empty() ? next_req_id() : req_id;   // ← изменено
+    std::string msg = j.dump();
+    std::lock_guard lk(queue_mtx_);
+    out_queue_.push_back(std::move(msg));
+    if (!write_in_progress_.exchange(true)) do_write();
 }
 
 void BybitTradeWSClient::cancel_order(const nlohmann::json& args) {
