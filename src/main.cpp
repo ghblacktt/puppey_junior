@@ -44,6 +44,7 @@
 #include <unordered_set>
 #include <execinfo.h>
 #include <unistd.h>
+#include "shared_state.h"
 
 namespace net = boost::asio;
 namespace ssl = net::ssl;
@@ -452,10 +453,10 @@ int main(int argc, char** argv) {
     // 1. Создаем конфиг Executor'а ДО его использования
     // ═══════════════════════════════════════════════════════════
     ArbPaperExecutor::Config paper_exec_cfg;
-    paper_exec_cfg.execution_latency_ms = 70;
+    paper_exec_cfg.paper.execution_latency_ms = 70;
     paper_exec_cfg.fee_bps              = 22.0;
     paper_exec_cfg.dir_fee_bps          = 12.0;
-    paper_exec_cfg.dir_entry_latency_ms = 180.0;
+    paper_exec_cfg.paper.dir_entry_latency_ms = 180.0;
     paper_exec_cfg.dir_exit_timeout_ms  = 2500.0;
     paper_exec_cfg.dir_min_net_move_bps = 10.0;
     paper_exec_cfg.dir_tp_markout_bps   = 20.0;
@@ -545,7 +546,7 @@ int main(int argc, char** argv) {
             });
 
     std::cout << "[MAIN] Paper Executor started (latency="
-              << paper_exec_cfg.execution_latency_ms << "ms)\n";
+              << paper_exec_cfg.paper.execution_latency_ms << "ms)\n";
     sharded_engine->set_arb_logger(arb_logger.get());
     arb_logger->start();
 
@@ -1317,7 +1318,6 @@ int main(int argc, char** argv) {
         mm_thread.detach();
     }
     std::cout << "[MAIN] running. Ctrl+C to stop. log: logs/mm.log\n";
-
     // ═══════════════════════════════════════════════════════════
     // 11) SlowLoop Supervisor
     // ═══════════════════════════════════════════════════════════
