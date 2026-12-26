@@ -479,6 +479,7 @@ int main(int argc, char** argv) {
     paper_exec_cfg.dir_global_kill_bps        = -50.0;
     paper_exec_cfg.dir_global_kill_window_ms  = 300'000;
     paper_exec_cfg.dir_global_kill_pause_ms   = 900'000;
+    paper_exec_cfg.mm_symbols = {"BTCUSDT", "ETHUSDT", "SOLUSDT", "WLFIUSDT"};
     // ═══════════════════════════════════════════════════════════
     // 2. Создаем шардированный движок
     // ═══════════════════════════════════════════════════════════

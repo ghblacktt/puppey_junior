@@ -120,6 +120,40 @@ public:
         int    dir_toxic_exit_count        = 2;     // 2+ adverse signals + we're in red → exit
         int    dir_toxic_exit_aggressive   = 3;     // 3+ adverse signals → exit even in green
         double dir_toxic_exit_max_pnl_bps  = 0.0;   // exit only if raw_pnl <= this (0 = "in red")
+
+        // ── Maker-first MM (v1) ──
+        bool   mm_enabled = true;
+        std::vector<std::string> mm_symbols;         // watchlist (populate in main.cpp)
+        std::string mm_follower_venue = "bybit";     // where we quote (v1: fixed)
+        double mm_edge_bps            = 20.0;         // quote at oracle ± edge
+        double mm_maker_fee_bps       = -2.0;         // maker rebate (receive = negative)
+        double mm_taker_fee_bps       = 12.0;         // taker fee (hedge leg)
+        double mm_quote_size_usd      = 100.0;
+        double mm_min_top_liq_usd     = 100.0;
+        double mm_max_spread_bps      = 100.0;        // skip if follower spread > this
+        double mm_hedge_delay_ms      = 50;
+        double mm_reject_prob         = 0.001;
+
+        // ── MM safety (критично) ──
+        uint64_t mm_max_bbo_age_ms         = 1000;    // skip if follower BBO stale > 1s
+        uint64_t mm_cooldown_ms            = 5000;    // 5s между fills per symbol
+        uint64_t mm_max_fills_per_minute   = 30;      // hard cap per minute
+        uint64_t mm_circuit_breaker_fills  = 100;     // window: 60s, при 100 fills — стоп
+        double   mm_max_fill_vs_oracle_bps = 150.0;   // sanity: fill далеко от oracle → skip
+
+// ── MM realism model ──
+// fill_prob: вероятность что наш quote реально получит fill при дислокации.
+// В реальности другие MM котируют ближе к oracle — мы в хвосте очереди.
+// Формула: fill_prob = base + (dislocation_bps - edge) / div
+        double   mm_fill_prob_base = 0.4;   // при dislocation = edge → 20% fill
+        double   mm_fill_prob_div  = 200.0; // при +200 bps dislocation → 100% fill
+
+// adverse_selection: часть fills будет adverse (агрессор не хеджировался на binance)
+        double   mm_adverse_prob      = 0.30;   // 30% fills adverse
+        double   mm_adverse_move_bps  = 5.0;    // adverse shift за 50ms
+
+// oracle_lag: наша котировка основана на устаревшем oracle (пока сигнал шёл до нас)
+        double   mm_oracle_lag_bps = 2.0;    // 180ms → ~2 bps сдвига oracle
     };
 
 
@@ -250,6 +284,7 @@ private:
         double filled_usd         = 0.0;   // фактически исполненный размер
         double strict_mult = 1.0;
     };
+
 
     // ═══ NEW: per-symbol статистика + global kill-switch ═══
     struct SymbolStats {
@@ -433,4 +468,65 @@ private:
                                  double initial_spread,
                                  double follower_mid_now,
                                  double follower_mid_entry) const;
+
+    struct MMPosition {
+        uint64_t id = 0;
+        std::string symbol;
+        std::string maker_venue;
+        std::string hedger_venue;
+        std::string oracle_venue = "binance";
+        int    direction = 0;           // +1 long, -1 short
+        double entry_px = 0.0;
+        double entry_size_usd = 0.0;
+        double entry_filled_usd = 0.0;
+        double entry_fill_ratio = 0.0;
+        uint64_t entry_ms = 0;
+        uint64_t hedge_due_ms = 0;
+        double oracle_mid_at_entry = 0.0;
+        bool   hedged = false;
+        uint64_t hedge_ms = 0;
+        double hedge_px = 0.0;
+        double hedge_slippage_bps = 0.0;
+        double hedge_fill_ratio = 0.0;
+        double realized_pnl_bps = 0.0;
+        double realized_pnl_usd = 0.0;
+        std::string exit_reason;
+
+        bool   hedge_px_override = false;
+        double adverse_shift_bps = 0.0;
+    };
+
+    std::unordered_map<std::string, uint64_t> mm_last_fill_ms_;
+    uint64_t mm_minute_window_start_ms_ = 0;
+    uint64_t mm_fills_this_minute_ = 0;
+    uint64_t mm_cb_window_start_ms_ = 0;
+    uint64_t mm_cb_fills_ = 0;
+
+    struct MMStats {
+        uint64_t fills = 0;
+        uint64_t hedged = 0;
+        uint64_t hedge_failed = 0;
+        uint64_t profitable = 0;
+        double   pnl_bps_sum = 0.0;
+        double   pnl_usd_sum = 0.0;
+    };
+
+// State:
+    std::vector<MMPosition> mm_positions_;
+    uint64_t next_mm_id_ = 1;
+    MMStats mm_stats_;
+    boost::asio::steady_timer mm_timer_;
+    uint64_t mm_last_diag_ms_ = 0;
+
+// Methods:
+    void mm_start();
+    void mm_stop();
+    void mm_schedule_tick();
+    void mm_tick();
+    void mm_process_symbol(const std::string& symbol);
+    void mm_execute_hedges();
+    void mm_execute_hedge(MMPosition& pos);
+    void mm_persist(const MMPosition& pos);
+    std::string mm_select_hedger(const std::string& symbol,
+                                 const std::string& maker_venue, int direction);
 };

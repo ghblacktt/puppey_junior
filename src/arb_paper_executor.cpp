@@ -81,7 +81,8 @@ ArbPaperExecutor::ArbPaperExecutor(net::io_context& ioc,
           autoblock_timer_(ioc),
           pg_conn_str_(pg_conn_str),
           dir_timer_(ioc),
-          cfg_(cfg)
+          cfg_(cfg),
+          mm_timer_(ioc)
 {
     pending_.reserve(4096);
     try {
@@ -121,7 +122,7 @@ void ArbPaperExecutor::start() {
 
     running_db_ = true;
     db_writer_thread_ = std::thread(&ArbPaperExecutor::db_writer_loop, this);
-
+    if (cfg_.mm_enabled) mm_start();
     schedule_tick();
     schedule_directional_check();
     schedule_autoblock();   // ← если раньше этого не было — теперь autoblock активен
@@ -139,6 +140,7 @@ void ArbPaperExecutor::stop() {
     if (db_writer_thread_.joinable()) {
         db_writer_thread_.join();
     }
+    mm_stop();
 
     std::cout << "[PaperExec] stopped (DB writer finished)\n";
 }
@@ -1775,4 +1777,378 @@ auto ArbPaperExecutor::detect_toxicity(
     }
 
     return toxic_signals;
+}
+
+// ═══════════════════════════════════════════════════════════════
+// Maker-first MM
+// ═══════════════════════════════════════════════════════════════
+
+void ArbPaperExecutor::mm_start() {
+    static std::atomic<bool> mm_started{false};
+    if (mm_started.exchange(true)) {
+        std::cerr << "[MM] mm_start() already called — skipping\n";
+        return;
+    }
+
+    if (!cfg_.mm_enabled) return;
+    if (!sharded_engine_) {
+        std::cerr << "[MM] no sharded_engine — skipping MM start\n";
+        return;
+    }
+    if (cfg_.mm_symbols.empty()) {
+        std::cerr << "[MM] no symbols configured — skipping MM start\n";
+        return;
+    }
+    std::cout << "[MM] started | follower=" << cfg_.mm_follower_venue
+              << " edge=" << cfg_.mm_edge_bps << "bps"
+              << " lag=" << cfg_.mm_oracle_lag_bps << "bps"
+              << " fill_prob_base=" << cfg_.mm_fill_prob_base
+              << " adverse_prob=" << cfg_.mm_adverse_prob
+              << " symbols=" << cfg_.mm_symbols.size() << std::endl;
+    mm_schedule_tick();
+}
+
+void ArbPaperExecutor::mm_stop() {
+    mm_timer_.cancel();
+}
+
+void ArbPaperExecutor::mm_schedule_tick() {
+    mm_timer_.expires_after(std::chrono::milliseconds(5));
+    mm_timer_.async_wait([this](boost::system::error_code ec) {
+        if (ec || !running_ || !cfg_.mm_enabled) return;
+        try { mm_tick(); }
+        catch (const std::exception& e) { std::cerr << "[MM-EXC] " << e.what() << "\n"; }
+        mm_schedule_tick();
+    });
+}
+
+void ArbPaperExecutor::mm_tick() {
+    const uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+
+    for (const auto& sym : cfg_.mm_symbols) {
+        mm_process_symbol(sym);
+    }
+    mm_execute_hedges();
+
+    // Periodic diagnostic (60s)
+    if (now - mm_last_diag_ms_ >= 60'000) {
+        mm_last_diag_ms_ = now;
+        std::lock_guard lk(mtx_);
+        std::cerr << "[MM-DIAG-60s] fills=" << mm_stats_.fills
+                  << " hedged=" << mm_stats_.hedged
+                  << " hedge_failed=" << mm_stats_.hedge_failed
+                  << " profitable=" << mm_stats_.profitable
+                  << " pnl_bps_sum=" << std::setprecision(2) << mm_stats_.pnl_bps_sum
+                  << " pnl_usd_sum=" << mm_stats_.pnl_usd_sum
+                  << " open=" << mm_positions_.size() << "\n";
+    }
+}
+
+void ArbPaperExecutor::mm_process_symbol(const std::string& symbol) {
+    if (!sharded_engine_) return;
+
+    const uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+
+    // ═══ Oracle BBO ═══
+    auto [ob, oa] = sharded_engine_->get_venue_bbo(symbol, "binance");
+    if (ob <= 0 || oa <= 0) return;
+    const double oracle_mid = (ob + oa) / 2.0;
+
+    // ═══ Follower BBO ═══
+    const std::string& follower = cfg_.mm_follower_venue;
+    auto fbbo = sharded_engine_->get_venue_bbo_full(symbol, follower.c_str());
+    if (fbbo.bid <= 0 || fbbo.ask <= 0) return;
+    const double fb = fbbo.bid, fa = fbbo.ask;
+    const double fmid = (fb + fa) / 2.0;
+    const double fspread_bps = (fa - fb) / fmid * 10000.0;
+
+    // ═══ SAFETY 1: freshness (главный фикс против flood) ═══
+    if (fbbo.ts_ms > 0 && now - fbbo.ts_ms > cfg_.mm_max_bbo_age_ms) {
+        return;
+    }
+    if (fspread_bps > cfg_.mm_max_spread_bps) return;
+
+    const double top_liq = std::min(fb * fbbo.bid_size, fa * fbbo.ask_size);
+    if (top_liq < cfg_.mm_min_top_liq_usd) return;
+
+    // ═══ SAFETY 2: no pending hedge for this symbol ═══
+    {
+        std::lock_guard lk(mtx_);
+        for (const auto& p : mm_positions_) {
+            if (p.symbol == symbol) return;
+        }
+    }
+
+    // ═══ SAFETY 3: per-symbol cooldown ═══
+    {
+        std::lock_guard lk(mtx_);
+        auto it = mm_last_fill_ms_.find(symbol);
+        if (it != mm_last_fill_ms_.end() && now - it->second < cfg_.mm_cooldown_ms) {
+            return;
+        }
+    }
+
+    // ═══ SAFETY 4: rate limit per minute ═══
+    if (now - mm_minute_window_start_ms_ >= 60'000) {
+        mm_minute_window_start_ms_ = now;
+        mm_fills_this_minute_ = 0;
+    }
+    if (mm_fills_this_minute_ >= cfg_.mm_max_fills_per_minute) {
+        return;
+    }
+
+    // ═══ SAFETY 5: circuit breaker (глобальный, 60s окно) ═══
+    if (now - mm_cb_window_start_ms_ >= 60'000) {
+        mm_cb_window_start_ms_ = now;
+        mm_cb_fills_ = 0;
+    }
+    if (mm_cb_fills_ >= cfg_.mm_circuit_breaker_fills) {
+        return;   // молча пропускаем остаток минуты
+    }
+
+    // ═══ REALISM 1: oracle lag offset ═══
+    // Наша котировка основана на устаревшем oracle (пока сигнал шёл до нас).
+    // Сдвигаем котировку ПРОТИВ нас на mm_oracle_lag_bps — имитация latency.
+    const double lag_frac = cfg_.mm_oracle_lag_bps / 10000.0;
+    const double edge = cfg_.mm_edge_bps / 10000.0;
+    const double our_bid = ob * (1.0 - edge - lag_frac);
+    const double our_ask = oa * (1.0 + edge + lag_frac);
+
+    // ═══ Fill detection ═══
+    const bool bid_fill = (fa <= our_bid);
+    const bool ask_fill = (fb >= our_ask);
+    if (!bid_fill && !ask_fill) return;
+
+    // ═══ SAFETY 6: reject probability (exchange rejects taker side) ═══
+    thread_local std::mt19937 rng{std::random_device{}()};
+    std::uniform_real_distribution<double> coin(0.0, 1.0);
+    if (coin(rng) < cfg_.mm_reject_prob) return;
+
+    // ═══ SAFETY 7: sanity check vs oracle ═══
+    // Fill на 150+ bps от oracle — подозрительно (stale, decimal error).
+    const double fill_px = bid_fill ? our_bid : our_ask;
+    const double diff_vs_oracle_bps =
+            std::abs(fill_px - oracle_mid) / oracle_mid * 10000.0;
+    if (diff_vs_oracle_bps > cfg_.mm_max_fill_vs_oracle_bps) {
+        std::cerr << "[MM-SKIP-SUSPICIOUS] " << symbol
+                  << " fill_px=" << fill_px
+                  << " oracle=" << oracle_mid
+                  << " diff=" << diff_vs_oracle_bps << "bps\n";
+        return;
+    }
+
+    // ═══ REALISM 2: fill_prob ═══
+    // Другие MM котируют ближе к oracle → мы в хвосте очереди.
+    // При 20 bps дислокации — 20% fill. При 100 bps — 60%.
+    const double fill_prob = std::min(1.0,
+                                      cfg_.mm_fill_prob_base + (diff_vs_oracle_bps - cfg_.mm_edge_bps) / cfg_.mm_fill_prob_div);
+    if (coin(rng) > fill_prob) return;
+
+    // ═══ Fill! ═══
+    MMPosition pos;
+    pos.id = next_mm_id_++;
+    pos.symbol = symbol;
+    pos.maker_venue = follower;
+    pos.oracle_venue = "binance";
+    pos.direction = bid_fill ? +1 : -1;
+    pos.entry_px = fill_px;
+    pos.entry_size_usd = cfg_.mm_quote_size_usd;
+    pos.entry_filled_usd = cfg_.mm_quote_size_usd;
+    pos.entry_fill_ratio = 1.0;
+    pos.entry_ms = now;
+    pos.hedge_due_ms = now + cfg_.mm_hedge_delay_ms;
+    pos.oracle_mid_at_entry = oracle_mid;
+
+    // ═══ REALISM 3: adverse_selection ═══
+    // Агрессор на bybit не всегда хеджируется на binance (может на okx/другом).
+    // 30% fills будут adverse — binance движется против нас.
+    if (coin(rng) < cfg_.mm_adverse_prob) {
+        pos.hedge_px_override = true;
+        pos.adverse_shift_bps = cfg_.mm_adverse_move_bps;
+    }
+
+    pos.hedger_venue = mm_select_hedger(symbol, follower, pos.direction);
+    if (pos.hedger_venue.empty()) return;
+
+    // ═══ Register fill ═══
+    {
+        std::lock_guard lk(mtx_);
+        mm_positions_.push_back(pos);
+        mm_stats_.fills++;
+        mm_last_fill_ms_[symbol] = now;
+        mm_fills_this_minute_++;
+        mm_cb_fills_++;
+    }
+
+    std::cout << "[MM-FILL] " << symbol
+              << " dir=" << pos.direction
+              << " entry=" << pos.entry_px
+              << " hedger=" << pos.hedger_venue
+              << " oracle=" << oracle_mid
+              << " fill_prob=" << std::setprecision(2) << fill_prob
+              << (pos.hedge_px_override ? " [adverse]" : "")
+              << "\n";
+}
+
+void ArbPaperExecutor::mm_execute_hedges() {
+    const uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+
+    std::vector<MMPosition> due;
+    {
+        std::lock_guard lk(mtx_);
+        auto it = mm_positions_.begin();
+        while (it != mm_positions_.end()) {
+            if (now >= it->hedge_due_ms) {
+                due.push_back(*it);
+                it = mm_positions_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (auto& pos : due) {
+        mm_execute_hedge(pos);
+    }
+}
+
+void ArbPaperExecutor::mm_execute_hedge(MMPosition& pos) {
+    if (!sharded_engine_) return;
+    const uint64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+
+    auto hbbo = sharded_engine_->get_venue_bbo_full(pos.symbol, pos.hedger_venue.c_str());
+    if (hbbo.bid <= 0 || hbbo.ask <= 0) {
+        pos.exit_reason = "hedger_no_bbo";
+        pos.hedge_ms = now;
+        pos.hedged = true;
+        {
+            std::lock_guard lk(mtx_);
+            mm_stats_.hedge_failed++;
+        }
+        mm_persist(pos);
+        return;
+    }
+
+    const double hedge_top_liq = std::min(hbbo.bid * hbbo.bid_size,
+                                          hbbo.ask * hbbo.ask_size);
+    const double hedge_bbo_px = (pos.direction > 0) ? hbbo.bid : hbbo.ask;
+
+    thread_local std::mt19937 rng{std::random_device{}()};
+    auto hedge_fill = model_taker_execution(
+            hedge_bbo_px, hedge_top_liq, pos.entry_filled_usd,
+            -pos.direction,
+            cfg_.dir_exit_slippage_base_bps,
+            cfg_.dir_max_fill_multiplier,
+            cfg_.mm_reject_prob,
+            rng);
+
+    if (hedge_fill.rejected) {
+        // forced fill с worst-case slippage (как в exit-логике directional)
+        pos.hedge_px = (pos.direction > 0)
+                       ? hedge_bbo_px * (1.0 - 0.002)
+                       : hedge_bbo_px * (1.0 + 0.002);
+        pos.hedge_slippage_bps = 20.0;
+        pos.hedge_fill_ratio = 1.0;
+        pos.exit_reason = "hedge_reject_forced";
+    } else {
+        pos.hedge_px = hedge_fill.fill_px;
+        pos.hedge_slippage_bps = hedge_fill.slippage_bps;
+        pos.hedge_fill_ratio = hedge_fill.fill_ratio;
+        pos.exit_reason = "hedged";
+    }
+
+
+
+    pos.hedged = true;
+    pos.hedge_ms = now;
+// ═══ REALISM: применить adverse shift (если назначен) ═══
+    if (pos.hedge_px_override) {
+        if (pos.direction > 0) {
+            // LONG → hedge sells → цена хуже (ниже)
+            pos.hedge_px *= (1.0 - pos.adverse_shift_bps / 10000.0);
+        } else {
+            // SHORT → hedge buys → цена хуже (выше)
+            pos.hedge_px *= (1.0 + pos.adverse_shift_bps / 10000.0);
+        }
+    }
+    // Gross PnL
+    double gross_pnl_bps = 0.0;
+    if (pos.direction > 0) {
+        gross_pnl_bps = (pos.hedge_px - pos.entry_px) / pos.entry_px * 10000.0;
+    } else {
+        gross_pnl_bps = (pos.entry_px - pos.hedge_px) / pos.entry_px * 10000.0;
+    }
+    const double fee_cost_bps = cfg_.mm_taker_fee_bps + cfg_.mm_maker_fee_bps;
+    pos.realized_pnl_bps = gross_pnl_bps - fee_cost_bps;
+    pos.realized_pnl_usd = pos.realized_pnl_bps / 10000.0 * pos.entry_filled_usd;
+
+    {
+        std::lock_guard lk(mtx_);
+        mm_stats_.hedged++;
+        mm_stats_.pnl_bps_sum += pos.realized_pnl_bps;
+        mm_stats_.pnl_usd_sum += pos.realized_pnl_usd;
+        if (pos.realized_pnl_bps > 0) mm_stats_.profitable++;
+    }
+
+    mm_persist(pos);
+
+    std::cout << "[MM-CLOSE] " << pos.symbol
+              << " dir=" << pos.direction
+              << " entry=" << pos.entry_px
+              << " hedge=" << pos.hedge_px
+              << " pnl=" << std::setprecision(2) << pos.realized_pnl_bps << "bps"
+              << " $" << pos.realized_pnl_usd
+              << " slip=" << pos.hedge_slippage_bps << "bps"
+              << " reason=" << pos.exit_reason
+              << " dur=" << (now - pos.entry_ms) << "ms\n";
+}
+
+std::string ArbPaperExecutor::mm_select_hedger(
+        const std::string& symbol, const std::string& maker_venue, int direction) {
+    if (!sharded_engine_) return "";
+    const char* venues[] = {"binance", "bybit", "okx", "bingx", "htx", "bitunix"};
+    std::string best;
+    double best_px = (direction > 0) ? -1.0 : 1e18;
+    for (const char* v : venues) {
+        if (maker_venue == v) continue;
+        auto [b, a] = sharded_engine_->get_venue_bbo(symbol, v);
+        if (b <= 0 || a <= 0) continue;
+        double px = (direction > 0) ? b : a;
+        if (direction > 0) {
+            if (px > best_px) { best_px = px; best = v; }
+        } else {
+            if (px < best_px) { best_px = px; best = v; }
+        }
+    }
+    return best;
+}
+
+void ArbPaperExecutor::mm_persist(const MMPosition& pos) {
+    std::lock_guard<std::mutex> lk(db_conn_mtx_);
+    ensure_connection_locked();
+    if (!conn_ || !conn_->is_open()) return;
+    try {
+        pqxx::work txn(*conn_);
+        txn.exec(
+                "INSERT INTO mm_paper_trades "
+                "(symbol, maker_venue, hedger_venue, oracle_venue, direction, "
+                " entry_px, entry_size_usd, entry_filled_usd, entry_fill_ratio, entry_ms, "
+                " hedge_px, hedge_slippage_bps, hedge_ms, hedge_duration_ms, "
+                " realized_pnl_bps, realized_pnl_usd, maker_fee_bps, taker_fee_bps, "
+                " oracle_mid_at_entry, exit_reason) "
+                "VALUES ($1,$2,$3,$4,$5, $6,$7,$8,$9,$10, $11,$12,$13,$14, $15,$16,$17,$18, $19,$20)",
+                pqxx::params{
+                        pos.symbol, pos.maker_venue, pos.hedger_venue, pos.oracle_venue, pos.direction,
+                        pos.entry_px, pos.entry_size_usd, pos.entry_filled_usd, pos.entry_fill_ratio, (long)pos.entry_ms,
+                        pos.hedge_px, pos.hedge_slippage_bps, (long)pos.hedge_ms, (long)(pos.hedge_ms - pos.entry_ms),
+                        pos.realized_pnl_bps, pos.realized_pnl_usd, cfg_.mm_maker_fee_bps, cfg_.mm_taker_fee_bps,
+                        pos.oracle_mid_at_entry, pos.exit_reason
+                });
+        txn.commit();
+    } catch (const std::exception& e) {
+        std::cerr << "[MM-PERSIST-ERR] " << e.what() << "\n";
+    }
 }

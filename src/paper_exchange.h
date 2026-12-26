@@ -24,7 +24,7 @@ namespace arb {
             double taker_slippage_bps    = 3.0;     // floor for market orders
             double touch_fill_volume_usd = 2000.0;  // legacy — used only if model_queue=false
             double max_position_usd      = 60.0;
-
+            std::vector<std::string> mm_symbols;
             // NEW: realistic execution models
             int latency_ms_min = 30;
             int latency_ms_max = 70;
